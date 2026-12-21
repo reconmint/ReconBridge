@@ -287,6 +287,7 @@ mod panel {
         last_status: TrayStatus,
         show_steps: bool,
         last_h: f32,
+        needs_reposition: bool,
         refresh_started: Option<std::time::Instant>,
     }
 
@@ -830,7 +831,7 @@ mod panel {
                 egui::Label::new(RichText::new(detail).size(12.0).color(MUTED)).wrap(),
             );
         });
-        ui.add_space(8.0);
+        ui.add_space(5.0);
     }
 
     impl eframe::App for TrayApp {
@@ -853,6 +854,16 @@ mod panel {
                 },
             ));
             self.apply_status_to_tray(&status);
+            if self.needs_reposition {
+                self.needs_reposition = false;
+                if self
+                    .control
+                    .shown
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.control.show();
+                }
+            }
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.control.hide();
@@ -862,7 +873,7 @@ mod panel {
             // shoulder-surfing / screenshot sharing). Counts only.
             let connected = matches!(status, TrayStatus::Connected { .. });
 
-            let mut measured_h: f32 = 0.0;
+            let mut _measured_h: f32 = 0.0;
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -875,11 +886,13 @@ mod panel {
                             spread: 0,
                             color: Color32::from_black_alpha(70),
                         })
-                        .inner_margin(Margin::same(14)),
+                        .inner_margin(Margin::same(12)),
                 )
                 .show(ctx, |ui| {
+                    let content_top = ui.cursor().min.y;
+                    let mut content_bottom = content_top;
                     // Header: shield badge + title (+ invisible drag handle).
-                    ui.horizontal(|ui| {
+                    let r_header = ui.horizontal(|ui| {
                         if let Some(tex) = &self.header_tex {
                             ui.add(
                                 egui::Image::new((tex.id(), Vec2::new(38.0, 38.0)))
@@ -905,7 +918,7 @@ mod panel {
                     ui.add_space(6.0);
 
                     // Three-step checklist: found → running → port 9000 open.
-                    egui::Frame::new()
+                    let r_check = egui::Frame::new()
                         .fill(PAPER_LIGHT)
                         .stroke(Stroke::new(1.0, LINE))
                         .corner_radius(CornerRadius::same(14))
@@ -1037,6 +1050,7 @@ mod panel {
                         });
                     ui.add_space(10.0);
 
+                    let mut r_steps_bottom = content_top;
                     if matches!(status, TrayStatus::Disconnected) && self.show_steps {
                         let dummy = crate::tally_detect::TallyInstall {
                             exe_path: std::path::PathBuf::from("tally.exe"),
@@ -1045,7 +1059,7 @@ mod panel {
                         let steps = crate::tally_detect::enable_port_9000_steps(
                             self.info.installed.then_some(&dummy),
                         );
-                        egui::Frame::new()
+                        let r_steps = egui::Frame::new()
                             .fill(MARIGOLD_LIGHT)
                             .corner_radius(CornerRadius::same(14))
                             .inner_margin(Margin::symmetric(14, 10))
@@ -1056,6 +1070,7 @@ mod panel {
                                     ui.label(RichText::new(format!("{}. {}", i + 1, step)).size(11.5).color(INK));
                                 }
                             });
+                        r_steps_bottom = r_steps.response.rect.max.y;
                         ui.add_space(10.0);
                     }
 
@@ -1067,7 +1082,7 @@ mod panel {
                             let e = t.elapsed();
                             (e < Duration::from_millis(900)).then_some(e.as_secs_f32() * 10.0)
                         });
-                    ui.horizontal(|ui| {
+                    let r_actions = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         match &status {
                             TrayStatus::Unknown => {
@@ -1122,13 +1137,15 @@ mod panel {
                         .stroke(Stroke::new(1.0, MARIGOLD))
                         .min_size(Vec2::new(full_w, 38.0))
                         .corner_radius(CornerRadius::same(10));
-                        if ui.add(trouble).clicked() {
+                        let trouble_resp = ui.add(trouble);
+                        content_bottom = content_bottom.max(trouble_resp.rect.max.y);
+                        if trouble_resp.clicked() {
                             self.show_steps = !self.show_steps;
                         }
                     }
                     ui.add_space(10.0);
                     ui.separator();
-                    ui.horizontal(|ui| {
+                    let r_footer = ui.horizontal(|ui| {
                         // Mini shield-check (DPDP trust mark).
                         let (rect, _) = ui.allocate_exact_size(
                             Vec2::new(14.0, 16.0),
@@ -1167,11 +1184,28 @@ mod panel {
                             .wrap(),
                         );
                     });
-                    measured_h = ui.min_rect().height();
+                    content_bottom = content_bottom
+                        .max(r_header.response.rect.max.y)
+                        .max(r_check.response.rect.max.y)
+                        .max(r_steps_bottom)
+                        .max(r_actions.response.rect.max.y)
+                        .max(r_footer.response.rect.max.y);
+                    _measured_h = content_bottom - content_top;
                 });
-            // Auto-size to measured content (capped by work area): no
-            // wasted space at the bottom, no scrolling, no clipping.
-            if measured_h > 0.0 {
+            // Preset height per state (calibrated from captures), capped
+            // by the tray monitor's work area. No scrolling anywhere.
+            let desired_h_raw: f32 = match &status {
+                TrayStatus::Connected { .. } => 680.0,
+                TrayStatus::Unknown => 730.0,
+                TrayStatus::Disconnected => {
+                    if self.show_steps {
+                        980.0
+                    } else {
+                        830.0
+                    }
+                }
+            };
+            let desired_h = {
                 let (cx, cy) = self
                     .control
                     .tray_rect
@@ -1183,21 +1217,17 @@ mod panel {
                 let work = work_area_at(cx, cy);
                 let scale = ctx.pixels_per_point();
                 let max_h = ((work.3 - work.1) as f32 / scale) - 16.0;
-                let desired_h = (measured_h + 30.0).min(max_h).max(480.0);
-                if (desired_h - self.last_h).abs() > 2.0 {
-                    self.last_h = desired_h;
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                        PANEL_W,
-                        desired_h,
-                    )));
-                    if self
-                        .control
-                        .shown
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        self.control.show();
-                    }
-                }
+                desired_h_raw.min(max_h).max(480.0)
+            };
+            if (desired_h - self.last_h).abs() > 2.0 {
+                self.last_h = desired_h;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                    PANEL_W,
+                    desired_h,
+                )));
+                // Reposition next frame (after the resize lands) so the
+                // panel grows upward from its bottom anchor.
+                self.needs_reposition = true;
             }
         }
     }
@@ -1264,6 +1294,7 @@ mod panel {
             last_status: initial,
             show_steps: false,
             last_h: PANEL_H,
+            needs_reposition: false,
             refresh_started: None,
         };
 
