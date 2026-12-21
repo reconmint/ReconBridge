@@ -104,6 +104,12 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
     let api = BridgeApi::new(&cfg.api_base)?;
     let tally = TallyClient::new(&cfg.tally_url)?;
 
+    if !cli.show_console && !cli.no_open {
+        // Tray mode: never show the user a command prompt. Pairing opens the
+        // browser, so the code does not need the console. (--no-open pairing
+        // keeps the console visible so the code can be read.)
+        reconmint_bridge::tray::set_console_visible(false);
+    }
     if !cfg.is_paired() {
         println!("This PC is not paired with ReconMint yet.");
         perform_pairing(&api, &mut cfg, &path, cli.no_open)?;
@@ -115,7 +121,13 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
     println!("  Device    : {}", cfg.device_name);
     let install = detect_tally_install();
     println!("  TallyPrime: {}", describe_install(install.as_ref()));
-    if !tally.ping().reachable {
+    let initial = tally.ping();
+    reconmint_bridge::tray::set_status(
+        initial.reachable,
+        initial.companies.clone(),
+        initial.active_company.clone(),
+    );
+    if !initial.reachable {
         print_enable_port_steps(install.as_ref());
     }
     println!("Waiting for Tally pushes from ReconMint...");
@@ -135,9 +147,26 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
             eprintln!("ReconBridge run loop stopped: {err:#}");
         }
     });
-    let tally_for_status = tally.clone();
-    match reconmint_bridge::tray::run_tray(api.base_url().to_string(), move || {
-        print_status_summary(&tally_for_status);
+    let info = reconmint_bridge::tray::PanelInfo {
+        device_name: cfg.device_name.clone(),
+        api_base: api.base_url().to_string(),
+        tally_url: tally.url().to_string(),
+        install_label: describe_install(install.as_ref()),
+        installed: install.is_some(),
+        running: tally_process_running(),
+        app_version: APP_VERSION.to_string(),
+    };
+    let tally_refresh = tally.clone();
+    match reconmint_bridge::tray::run_tray(info, move || {
+        let tally = tally_refresh.clone();
+        std::thread::spawn(move || {
+            let status = tally.ping();
+            reconmint_bridge::tray::set_status(
+                status.reachable,
+                status.companies.clone(),
+                status.active_company.clone(),
+            );
+        });
     }) {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -232,6 +261,9 @@ fn cmd_status(cli: Cli, path: PathBuf, cfg: Config) -> Result<()> {
             println!("Companies   : none reported (open a company in TallyPrime)");
         } else {
             println!("Companies   : {}", status.companies.join(", "));
+            if !status.active_company.is_empty() {
+                println!("Active      : {}", status.active_company);
+            }
         }
     } else {
         println!("TallyPrime  : unreachable");
@@ -239,32 +271,6 @@ fn cmd_status(cli: Cli, path: PathBuf, cfg: Config) -> Result<()> {
         print_enable_port_steps(install.as_ref());
     }
     Ok(())
-}
-
-fn print_status_summary(tally: &TallyClient) {
-    let install = detect_tally_install();
-    println!("TallyPrime install : {}", describe_install(install.as_ref()));
-    println!(
-        "TallyPrime process : {}",
-        if tally_process_running() {
-            "running"
-        } else {
-            "not running"
-        }
-    );
-    let status = tally.ping();
-    if status.reachable {
-        println!("TallyPrime  : reachable");
-        if status.companies.is_empty() {
-            println!("Companies   : none reported (open a company in TallyPrime)");
-        } else {
-            println!("Companies   : {}", status.companies.join(", "));
-        }
-    } else {
-        println!("TallyPrime  : unreachable");
-        println!("Details     : {}", status.error);
-        print_enable_port_steps(install.as_ref());
-    }
 }
 
 fn print_enable_port_steps(install: Option<&reconmint_bridge::tally_detect::TallyInstall>) {
@@ -357,7 +363,11 @@ fn send_heartbeat(
         _ => {}
     }
     *last_reachable = Some(status.reachable);
-    reconmint_bridge::tray::set_status(status.reachable, status.companies.len());
+    reconmint_bridge::tray::set_status(
+        status.reachable,
+        status.companies.clone(),
+        status.active_company.clone(),
+    );
 
     let payload = HeartbeatPayload {
         app_version: APP_VERSION.to_string(),

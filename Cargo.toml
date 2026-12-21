@@ -19,6 +19,8 @@ winres = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+tray-icon = "0.19"
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 
 [dependencies]
 anyhow = "1.0"

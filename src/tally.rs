@@ -20,6 +20,8 @@ pub struct TallyStatus {
     pub reachable: bool,
     pub url: String,
     pub companies: Vec<String>,
+    /// Currently active (open) company: Tally lists it first.
+    pub active_company: String,
     pub error: String,
 }
 
@@ -436,6 +438,7 @@ impl TallyClient {
                 Ok(companies) => TallyStatus {
                     reachable: true,
                     url: self.url.clone(),
+                    active_company: companies.first().cloned().unwrap_or_default(),
                     companies,
                     error: String::new(),
                 },
@@ -443,6 +446,7 @@ impl TallyClient {
                     reachable: false,
                     url: self.url.clone(),
                     companies: Vec::new(),
+                    active_company: String::new(),
                     error: format!("Unexpected response from TallyPrime: {err}"),
                 },
             },
@@ -450,6 +454,7 @@ impl TallyClient {
                 reachable: false,
                 url: self.url.clone(),
                 companies: Vec::new(),
+                active_company: String::new(),
                 error: err.to_string(),
             },
         }
