@@ -8,6 +8,9 @@ use reconmint_bridge::job::process_job_package;
 use reconmint_bridge::pairing::{open_browser, poll_pairing};
 use reconmint_bridge::result::{PhaseResult, PushResult};
 use reconmint_bridge::tally::{validate_tally_url, TallyClient, TallyStatus};
+use reconmint_bridge::tally_detect::{
+    describe_install, detect_tally_install, enable_port_9000_steps, tally_process_running,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread::sleep;
@@ -106,10 +109,15 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
         perform_pairing(&api, &mut cfg, &path, cli.no_open)?;
     }
 
-    println!("ReconMint Bridge {APP_VERSION} running.");
+    println!("ReconBridge {APP_VERSION} running.");
     println!("  API base  : {}", api.base_url());
     println!("  Tally URL : {}", tally.url());
     println!("  Device    : {}", cfg.device_name);
+    let install = detect_tally_install();
+    println!("  TallyPrime: {}", describe_install(install.as_ref()));
+    if !tally.ping().reachable {
+        print_enable_port_steps(install.as_ref());
+    }
     println!("Keep this window open. Press Ctrl+C to stop.");
     println!("Waiting for Tally pushes from ReconMint...");
     run_loop(&api, &tally, &cfg)
@@ -162,7 +170,7 @@ fn cmd_pair(cli: Cli, path: PathBuf, mut cfg: Config, force: bool) -> Result<()>
             "This PC is already paired with ReconMint (device: {}).",
             cfg.device_name
         );
-        println!("Run `reconmint-bridge pair --force` to replace the saved pairing.");
+        println!("Run `ReconBridge pair --force` to replace the saved pairing.");
         return Ok(());
     }
     perform_pairing(&api, &mut cfg, &path, cli.no_open)
@@ -179,8 +187,18 @@ fn cmd_status(cli: Cli, path: PathBuf, cfg: Config) -> Result<()> {
     if cfg.is_paired() {
         println!("Pairing     : paired (device token saved)");
     } else {
-        println!("Pairing     : not paired (run `reconmint-bridge pair`)");
+        println!("Pairing     : not paired (run `ReconBridge pair`)");
     }
+    let install = detect_tally_install();
+    println!("TallyPrime install : {}", describe_install(install.as_ref()));
+    println!(
+        "TallyPrime process : {}",
+        if tally_process_running() {
+            "running"
+        } else {
+            "not running"
+        }
+    );
     println!("Tally URL   : {}", tally.url());
     let status = tally.ping();
     if status.reachable {
@@ -193,8 +211,16 @@ fn cmd_status(cli: Cli, path: PathBuf, cfg: Config) -> Result<()> {
     } else {
         println!("TallyPrime  : unreachable");
         println!("Details     : {}", status.error);
+        print_enable_port_steps(install.as_ref());
     }
     Ok(())
+}
+
+fn print_enable_port_steps(install: Option<&reconmint_bridge::tally_detect::TallyInstall>) {
+    println!("How to enable TallyPrime's HTTP server on port 9000:");
+    for (i, step) in enable_port_9000_steps(install).iter().enumerate() {
+        println!("  {}. {}", i + 1, step);
+    }
 }
 
 fn cmd_push(
@@ -380,7 +406,7 @@ fn run_loop(api: &BridgeApi, tally: &TallyClient, cfg: &Config) -> Result<()> {
                     let delay = auth_backoff.next();
                     eprintln!(
                         "[{}] ReconMint rejected the device token (HTTP 401). Re-pair with \
-                         `reconmint-bridge pair --force`. Retrying in {}s.",
+                         `ReconBridge pair --force`. Retrying in {}s.",
                         now_hms(),
                         delay.as_secs()
                     );
