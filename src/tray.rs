@@ -141,6 +141,25 @@ pub fn make_icon_rgba_for(status: &TrayStatus) -> (Vec<u8>, u32, u32) {
     (px, w, h)
 }
 
+/// Detach from the console entirely (Windows; no-op elsewhere). Used in tray
+/// mode so no command-prompt window is ever shown to the user — including
+/// when launched from Windows Terminal, where hiding fails (pseudo-console)
+/// but detaching still works.
+pub fn detach_console() {
+    #[cfg(windows)]
+    {
+        #[allow(non_snake_case)]
+        mod ffi {
+            extern "system" {
+                pub fn FreeConsole() -> i32;
+            }
+        }
+        unsafe {
+            ffi::FreeConsole();
+        }
+    }
+}
+
 /// Show or hide this process's console window (Windows; no-op elsewhere).
 pub fn set_console_visible(visible: bool) {
     #[cfg(windows)]
@@ -153,6 +172,7 @@ pub fn set_console_visible(visible: bool) {
                 pub fn GetConsoleWindow() -> HWND;
                 pub fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> i32;
                 pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+                pub fn FreeConsole() -> i32;
             }
             pub const SW_HIDE: i32 = 0;
             pub const SW_SHOW: i32 = 5;
@@ -210,7 +230,43 @@ mod panel {
         open_id: tray_icon::menu::MenuId,
         quit_id: tray_icon::menu::MenuId,
         visible: bool,
+        ever_focused: bool,
+        shown_at: Option<std::time::Instant>,
+        positioned: bool,
         last_status: TrayStatus,
+    }
+
+    /// Logical window size of the flyout (must match NativeOptions below).
+    const PANEL_W: f32 = 400.0;
+    const PANEL_H: f32 = 680.0;
+
+    /// Bottom-right outer position (logical px, above the taskbar) from
+    /// Win32 screen metrics. egui's screen_rect is unreliable before the
+    /// window is first shown, so query the OS directly.
+    fn bottom_right_outer_position() -> egui::Pos2 {
+        #[allow(non_snake_case)]
+        mod ffi {
+            extern "system" {
+                pub fn GetSystemMetrics(n_index: i32) -> i32;
+                pub fn GetDpiForSystem() -> u32;
+            }
+            pub const SM_CXSCREEN: i32 = 0;
+            pub const SM_CYSCREEN: i32 = 1;
+        }
+        unsafe {
+            let cx = ffi::GetSystemMetrics(ffi::SM_CXSCREEN) as f32;
+            let cy = ffi::GetSystemMetrics(ffi::SM_CYSCREEN) as f32;
+            let scale = (ffi::GetDpiForSystem() as f32) / 96.0;
+            if cx > 0.0 && cy > 0.0 && scale > 0.0 {
+                let logical_w = cx / scale;
+                let logical_h = cy / scale;
+                return egui::Pos2::new(
+                    (logical_w - PANEL_W - 14.0).max(0.0),
+                    (logical_h - PANEL_H - 56.0).max(0.0),
+                );
+            }
+        }
+        egui::Pos2::new(80.0, 80.0)
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -223,6 +279,14 @@ mod panel {
     impl TrayApp {
         fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
             self.visible = visible;
+            self.shown_at = visible.then_some(std::time::Instant::now());
+            if visible && !self.positioned {
+                // Anchor bottom-right above the taskbar, like a flyout.
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
+                    bottom_right_outer_position(),
+                ));
+                self.positioned = true;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -308,12 +372,32 @@ mod panel {
     impl eframe::App for TrayApp {
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             ctx.request_repaint_after(Duration::from_millis(400));
+            if self.visible && !self.positioned {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
+                    bottom_right_outer_position(),
+                ));
+                self.positioned = true;
+            }
             self.poll_tray_events(ctx);
             let status = current_status();
             self.apply_status_to_tray(&status);
 
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.set_visible(ctx, false);
+            }
+            // Flyout behaviour: clicking away hides the panel back to the tray.
+            let focused = ctx.input(|i| i.viewport().focused);
+            if focused == Some(true) {
+                self.ever_focused = true;
+            } else if focused == Some(false)
+                && std::env::var_os("RECONBRIDGE_TRAY_NO_AUTOHIDE").is_none()
+                && self.visible
+                && self.ever_focused
+                && self
+                    .shown_at
+                    .is_some_and(|t| t.elapsed() > Duration::from_millis(1500))
+            {
                 self.set_visible(ctx, false);
             }
 
@@ -325,10 +409,21 @@ mod panel {
             };
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(PAPER))
+                .frame(
+                    egui::Frame::new()
+                        .fill(PAPER)
+                        .corner_radius(CornerRadius::same(16))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .shadow(egui::Shadow {
+                            offset: [0, 8],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_black_alpha(70),
+                        })
+                        .inner_margin(Margin::same(18)),
+                )
                 .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    // Header: shield badge + title.
+                    // Header: shield badge + title (+ invisible drag handle).
                     ui.horizontal(|ui| {
                         egui::Frame::new()
                             .fill(BRAND)
@@ -355,6 +450,15 @@ mod panel {
                             ui.label(RichText::new("ReconBridge").size(21.0).strong().color(INK));
                             ui.label(RichText::new("ReconMint → TallyPrime helper").size(12.0).color(MUTED));
                         });
+                        // Invisible drag handle (frameless window).
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(90.0, 24.0),
+                            egui::Sense::drag(),
+                        );
+                        if resp.drag_started() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                        let _ = rect;
                     });
                     ui.add_space(12.0);
 
@@ -543,16 +647,24 @@ mod panel {
             open_id: open_item.id().clone(),
             quit_id: quit_item.id().clone(),
             visible: show_on_start,
+            ever_focused: false,
+            shown_at: show_on_start.then_some(std::time::Instant::now()),
+            positioned: false,
             last_status: initial,
         };
 
         let options = eframe::NativeOptions {
             viewport: ViewportBuilder::default()
-                .with_inner_size([400.0, 640.0])
+                .with_inner_size([PANEL_W, PANEL_H])
                 .with_resizable(false)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_window_level(egui::WindowLevel::AlwaysOnTop)
                 .with_visible(show_on_start),
             ..Default::default()
         };
+        // Tray is up: detach from any console so no command prompt is shown.
+        super::detach_console();
         eframe::run_native(
             "ReconBridge",
             options,

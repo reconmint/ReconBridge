@@ -32,6 +32,10 @@ pub struct Cli {
     /// Do not open the pairing URL in the default browser
     #[arg(long, global = true)]
     pub no_open: bool,
+
+    /// Keep the console window visible instead of minimizing to the system tray (run mode)
+    #[arg(long, global = true)]
+    pub show_console: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
