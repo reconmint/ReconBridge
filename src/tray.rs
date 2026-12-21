@@ -894,15 +894,31 @@ mod panel {
             }
         }
         let word_y = match kind {
-            GaugeKind::Connected => -18.0,
-            GaugeKind::Connecting => -20.0,
-            GaugeKind::Disconnected => -16.0,
+            GaugeKind::Connected => -16.0,
+            GaugeKind::Connecting => -18.0,
+            GaugeKind::Disconnected => -14.0,
         };
-        let word_size = match kind {
+        // Fit the word inside the arc: shrink the font until its measured
+        // width fits the chord at the top of the glyphs (no overlap).
+        let mut word_size: f32 = match kind {
             GaugeKind::Connected => 20.0,
             GaugeKind::Connecting => 19.0,
-            GaugeKind::Disconnected => 17.0,
+            GaugeKind::Disconnected => 18.0,
         };
+        loop {
+            let top_dy = (word_y - word_size * 0.4).abs();
+            let half_chord = (radius * radius - top_dy * top_dy).max(100.0).sqrt();
+            let max_w = half_chord * 2.0 - 10.0;
+            let galley = painter.layout_no_wrap(
+                word.to_string(),
+                egui::FontId::proportional(word_size),
+                Color32::TRANSPARENT,
+            );
+            if galley.rect.width() <= max_w || word_size <= 11.0 {
+                break;
+            }
+            word_size -= 1.0;
+        }
         painter.text(
             center + Vec2::new(0.0, word_y),
             egui::Align2::CENTER_CENTER,
@@ -910,11 +926,24 @@ mod panel {
             egui::FontId::proportional(word_size),
             INK,
         );
+        // Subtext: shrink to fit the allocation width.
+        let mut sub_size: f32 = 11.5;
+        loop {
+            let galley = painter.layout_no_wrap(
+                sub.to_string(),
+                egui::FontId::proportional(sub_size),
+                Color32::TRANSPARENT,
+            );
+            if galley.rect.width() <= width - 16.0 || sub_size <= 9.0 {
+                break;
+            }
+            sub_size -= 0.5;
+        }
         painter.text(
             center + Vec2::new(0.0, word_y + 32.0),
             egui::Align2::CENTER_CENTER,
             sub,
-            egui::FontId::proportional(11.5),
+            egui::FontId::proportional(sub_size),
             MUTED,
         );
     }
