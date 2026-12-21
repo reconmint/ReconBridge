@@ -1,0 +1,5 @@
+# Ship a self-contained exe: static MSVC CRT so ReconBridge.exe runs on a
+# clean Windows PC without the VC++ 2015-2022 Redistributable
+# (STATUS_DLL_NOT_FOUND 0xC0000135 otherwise, verified on a fresh VM guest).
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
