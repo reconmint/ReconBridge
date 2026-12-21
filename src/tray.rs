@@ -317,7 +317,7 @@ mod panel {
 
     /// Logical window size of the flyout (must match NativeOptions below).
     const PANEL_W: f32 = 380.0;
-    const PANEL_H: f32 = 710.0;
+    const PANEL_H: f32 = 640.0;
 
     // --- Win32 window control (visibility owned by the tray thread) ---
     #[allow(non_snake_case)]
@@ -441,40 +441,6 @@ mod panel {
                         win::SWP_FRAMECHANGED | 0x0002 | 0x0004 | win::SWP_NOSIZE,
                     );
                 }
-            }
-        }
-
-        /// Keep the current top fixed when height changes (grow downward),
-        /// clamped so the bottom never leaves the tray monitor's work area.
-        pub fn reposition_top(&self, new_h_logical: f32, scale: f32) {
-            let h = self.hwnd();
-            if h.is_null() {
-                return;
-            }
-            let mut wr = win::RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            unsafe {
-                win::GetWindowRect(h, &mut wr);
-            }
-            let win_w = wr.right - wr.left;
-            let tray_rect = *self.tray_rect.lock().unwrap();
-            let (cx, cy) = match tray_rect {
-                Some((l, t, r, b)) => ((l + r) / 2, (t + b) / 2),
-                None => cursor_pos(),
-            };
-            let work = work_area_at(cx, cy);
-            let new_h = (new_h_logical * scale) as i32;
-            let x = (work.2 - win_w - 10).clamp(work.0, (work.2 - win_w).max(work.0));
-            let y = wr.top.min(work.3 - new_h).max(work.1);
-            unsafe {
-                win::SetWindowPos(
-                    h,
-                    win::HWND_TOPMOST,
-                    x,
-                    y,
-                    0,
-                    0,
-                    win::SWP_NOSIZE | win::SWP_SHOWWINDOW,
-                );
             }
         }
 
@@ -924,10 +890,9 @@ mod panel {
                     .shown
                     .load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    // Grow downward from the current top (clamped to the
-                    // work area) rather than re-anchoring upward.
-                    self.control
-                        .reposition_top(self.last_h, ctx.pixels_per_point());
+                    // Grow upward: re-anchor bottom 30px above the tray
+                    // icon at the new height.
+                    self.control.show();
                 }
             }
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -1261,13 +1226,13 @@ mod panel {
             // Preset height per state (calibrated from captures), capped
             // by the tray monitor's work area. No scrolling anywhere.
             let desired_h_raw: f32 = match &status {
-                TrayStatus::Connected { .. } => 680.0,
-                TrayStatus::Unknown => 730.0,
+                TrayStatus::Connected { .. } => 640.0,
+                TrayStatus::Unknown => 690.0,
                 TrayStatus::Disconnected => {
                     if self.show_steps {
-                        980.0
+                        960.0
                     } else {
-                        830.0
+                        800.0
                     }
                 }
             };
