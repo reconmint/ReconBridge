@@ -107,16 +107,16 @@ pub fn app_icon_rgba(size: u32) -> Option<Vec<u8>> {
 fn draw_status_dot(px: &mut [u8], status: &TrayStatus) {
     let white = [255u8, 255, 255, 255];
     let dot = match status {
-        TrayStatus::Connected { .. } => [6u8, 118, 71, 255],
-        TrayStatus::Disconnected => [201, 123, 22, 255],
-        TrayStatus::Unknown => [90, 106, 118, 255],
+        TrayStatus::Connected { .. } => [6u8, 118, 71, 255], // theme success
+        TrayStatus::Disconnected => [217, 45, 32, 255],      // danger red
+        TrayStatus::Unknown => [90, 106, 118, 255],          // theme muted
     };
-    for y in 20..=31i32 {
-        for x in 20..=31i32 {
-            let d2 = (x - 25) * (x - 25) + (y - 25) * (y - 25);
-            let c = if d2 <= 16 {
+    for y in 17..=31i32 {
+        for x in 17..=31i32 {
+            let d2 = (x - 24) * (x - 24) + (y - 24) * (y - 24);
+            let c = if d2 <= 25 {
                 dot
-            } else if d2 <= 25 {
+            } else if d2 <= 42 {
                 white
             } else {
                 continue;
@@ -175,18 +175,18 @@ fn make_shield_rgba_for(status: &TrayStatus) -> (Vec<u8>, u32, u32) {
     };
     stroke(10, 16, 1, 1, 4);
     stroke(14, 20, 1, -1, 8);
-    // Status dot: filled circle centred (25,25), radius 4, white ring radius 5.
+    // Status dot: filled circle centred (24,24), radius 5, white ring radius ~6.5.
     let dot = match status {
         TrayStatus::Connected { .. } => [6u8, 118, 71, 255], // theme success #067647
-        TrayStatus::Disconnected => [201, 123, 22, 255],     // theme marigold #C97B16
+        TrayStatus::Disconnected => [217, 45, 32, 255],      // danger red
         TrayStatus::Unknown => [90, 106, 118, 255],          // theme muted #5A6A76
     };
-    for y in 20..=31i32 {
-        for x in 20..=31i32 {
-            let d2 = (x - 25) * (x - 25) + (y - 25) * (y - 25);
-            if d2 <= 16 {
+    for y in 17..=31i32 {
+        for x in 17..=31i32 {
+            let d2 = (x - 24) * (x - 24) + (y - 24) * (y - 24);
+            if d2 <= 25 {
                 set(x, y, dot);
-            } else if d2 <= 25 {
+            } else if d2 <= 42 {
                 set(x, y, white);
             }
         }
@@ -290,6 +290,7 @@ mod panel {
         tray: Option<TrayIcon>,
         last_status: TrayStatus,
         show_steps: bool,
+        refresh_started: Option<std::time::Instant>,
     }
 
     impl TrayApp {
@@ -324,8 +325,8 @@ mod panel {
     }
 
     /// Logical window size of the flyout (must match NativeOptions below).
-    const PANEL_W: f32 = 400.0;
-    const PANEL_H: f32 = 680.0;
+    const PANEL_W: f32 = 380.0;
+    const PANEL_H: f32 = 600.0;
 
     // --- Win32 window control (visibility owned by the tray thread) ---
     #[allow(non_snake_case)]
@@ -594,6 +595,43 @@ mod panel {
         }
     }
 
+    /// Small circular-arrow refresh icon button; spins while `phase` is Some.
+    fn refresh_button(ui: &mut egui::Ui, phase: Option<f32>) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 40.0), egui::Sense::click());
+        let painter = ui.painter();
+        let fill = if resp.hovered() { BRAND_LIGHT } else { PAPER_LIGHT };
+        painter.rect_filled(rect, CornerRadius::same(10), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, LINE),
+            egui::StrokeKind::Inside,
+        );
+        let fg = if phase.is_some() { BRAND } else { MUTED };
+        let c = rect.center();
+        let start = phase.unwrap_or(-0.6);
+        let pts: Vec<egui::Pos2> = (0..=16)
+            .map(|i| {
+                let a = start + (i as f32 / 16.0) * 4.4;
+                c + Vec2::new(a.cos() as f32 * 9.0, a.sin() as f32 * 9.0)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(2.2, fg)));
+        // Arrowhead at arc end.
+        let end_a = start + 4.4;
+        let end = c + Vec2::new(end_a.cos() * 9.0, end_a.sin() * 9.0);
+        for da in [-2.5f32, -3.8f32] {
+            let aa = end_a + da;
+            let p2 = end
+                + Vec2::new(
+                    aa.cos() * 6.0 - end_a.cos() * 2.0,
+                    aa.sin() * 6.0 - end_a.sin() * 2.0,
+                );
+            painter.line_segment([end, p2], Stroke::new(2.2, fg));
+        }
+        resp
+    }
+
     fn mark(ui: &mut egui::Ui, state: Mark) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
         let painter = ui.painter();
@@ -664,7 +702,7 @@ mod panel {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 150.0), egui::Sense::hover());
         let painter = ui.painter();
-        let center = egui::Pos2::new(rect.center().x, rect.bottom() - 24.0);
+        let center = egui::Pos2::new(rect.center().x, rect.bottom() - 20.0);
         let radius = (width / 2.0 - 16.0).min(68.0).max(40.0);
         let pt = |t: f32| {
             let a = std::f32::consts::PI + t * std::f32::consts::PI;
@@ -813,14 +851,16 @@ mod panel {
     impl eframe::App for TrayApp {
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             let status = current_status();
-            ctx.request_repaint_after(Duration::from_millis(if matches!(
-                status,
-                TrayStatus::Unknown
-            ) {
-                50
-            } else {
-                400
-            }));
+            let refreshing = self
+                .refresh_started
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(900));
+            ctx.request_repaint_after(Duration::from_millis(
+                if matches!(status, TrayStatus::Unknown) || refreshing {
+                    50
+                } else {
+                    400
+                },
+            ));
             self.apply_status_to_tray(&status);
 
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -847,7 +887,7 @@ mod panel {
                             spread: 0,
                             color: Color32::from_black_alpha(70),
                         })
-                        .inner_margin(Margin::same(18)),
+                        .inner_margin(Margin::same(14)),
                 )
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
@@ -922,7 +962,7 @@ mod panel {
                         .fill(PAPER_LIGHT)
                         .stroke(Stroke::new(1.0, LINE))
                         .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::symmetric(16, 14))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .shadow(egui::Shadow {
                             offset: [0, 3],
                             blur: 12,
@@ -959,7 +999,7 @@ mod panel {
                         .fill(PAPER_LIGHT)
                         .stroke(Stroke::new(1.0, LINE))
                         .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::symmetric(16, 14))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .shadow(egui::Shadow {
                             offset: [0, 3],
                             blur: 12,
@@ -1108,47 +1148,57 @@ mod panel {
 
                     // Actions (state-aware, per reference states).
                     let full_w = ui.available_width();
+                    let refresh_phase = self
+                        .refresh_started
+                        .and_then(|t| {
+                            let e = t.elapsed();
+                            (e < Duration::from_millis(900)).then_some(e.as_secs_f32() * 10.0)
+                        });
                     if matches!(status, TrayStatus::Unknown) {
                         let b = Button::new(RichText::new("Connecting…").size(14.0).strong().color(Color32::WHITE))
                             .fill(BRAND)
-                            .min_size(Vec2::new(full_w, 42.0))
+                            .min_size(Vec2::new(full_w, 40.0))
                             .corner_radius(CornerRadius::same(10));
                         ui.add(b);
                         ui.add_space(8.0);
                         let cancel = Button::new(RichText::new("Cancel").size(13.5).color(INK))
                             .fill(PAPER_LIGHT)
                             .stroke(Stroke::new(1.0, LINE))
-                            .min_size(Vec2::new(full_w, 42.0))
+                            .min_size(Vec2::new(full_w, 40.0))
                             .corner_radius(CornerRadius::same(10));
                         if ui.add(cancel).clicked() {
                             self.control.hide();
                         }
                     } else if connected {
-                        let connect = Button::new(RichText::new("Open ReconMint").size(14.0).strong().color(Color32::WHITE))
-                            .fill(BRAND)
-                            .min_size(Vec2::new(full_w, 42.0))
-                            .corner_radius(CornerRadius::same(10));
-                        if ui.add(connect).clicked() {
-                            let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
-                            let _ = crate::pairing::open_browser(&url);
-                        }
-                        ui.add_space(8.0);
-                        let check = Button::new(RichText::new("Check again").size(13.5).color(INK))
-                            .fill(PAPER_LIGHT)
-                            .stroke(Stroke::new(1.0, LINE))
-                            .min_size(Vec2::new(140.0, 40.0))
-                            .corner_radius(CornerRadius::same(10));
-                        if ui.add(check).clicked() {
-                            (self.on_refresh)();
-                        }
+                        ui.horizontal(|ui| {
+                            let connect = Button::new(RichText::new("Open ReconMint").size(14.0).strong().color(Color32::WHITE))
+                                .fill(BRAND)
+                                .min_size(Vec2::new(full_w - 50.0, 40.0))
+                                .corner_radius(CornerRadius::same(10));
+                            if ui.add(connect).clicked() {
+                                let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
+                                let _ = crate::pairing::open_browser(&url);
+                            }
+                            if refresh_button(ui, refresh_phase).clicked() {
+                                self.refresh_started = Some(std::time::Instant::now());
+                                (self.on_refresh)();
+                            }
+                        });
                     } else {
-                        let retry = Button::new(RichText::new("Retry Connection").size(14.0).strong().color(Color32::WHITE))
-                            .fill(BRAND)
-                            .min_size(Vec2::new(full_w, 42.0))
-                            .corner_radius(CornerRadius::same(10));
-                        if ui.add(retry).clicked() {
-                            (self.on_refresh)();
-                        }
+                        ui.horizontal(|ui| {
+                            let retry = Button::new(RichText::new("Retry Connection").size(14.0).strong().color(Color32::WHITE))
+                                .fill(BRAND)
+                                .min_size(Vec2::new(full_w - 50.0, 40.0))
+                                .corner_radius(CornerRadius::same(10));
+                            if ui.add(retry).clicked() {
+                                self.refresh_started = Some(std::time::Instant::now());
+                                (self.on_refresh)();
+                            }
+                            if refresh_button(ui, refresh_phase).clicked() {
+                                self.refresh_started = Some(std::time::Instant::now());
+                                (self.on_refresh)();
+                            }
+                        });
                         ui.add_space(8.0);
                         let trouble = Button::new(
                             RichText::new(if self.show_steps { "Hide steps" } else { "Troubleshoot" })
@@ -1157,7 +1207,7 @@ mod panel {
                         )
                         .fill(PAPER_LIGHT)
                         .stroke(Stroke::new(1.0, MARIGOLD))
-                        .min_size(Vec2::new(full_w, 42.0))
+                        .min_size(Vec2::new(full_w, 40.0))
                         .corner_radius(CornerRadius::same(10));
                         if ui.add(trouble).clicked() {
                             self.show_steps = !self.show_steps;
@@ -1254,6 +1304,7 @@ mod panel {
             tray: Some(tray),
             last_status: initial,
             show_steps: true,
+            refresh_started: None,
         };
 
         let options = eframe::NativeOptions {
@@ -1353,14 +1404,14 @@ mod tests {
     fn status_dot_colours_match_connection_state() {
         let centre = |status: TrayStatus| {
             let (rgba, w, _) = make_icon_rgba_for(&status);
-            let i = ((25 * w + 25) * 4) as usize;
+            let i = ((24 * w + 24) * 4) as usize;
             <[u8; 4]>::try_from(&rgba[i..i + 4]).unwrap()
         };
         assert_eq!(
             centre(TrayStatus::Connected { names: vec!["Co".into()], active: "Co".into() }),
             [6, 118, 71, 255]
         );
-        assert_eq!(centre(TrayStatus::Disconnected), [201, 123, 22, 255]);
+        assert_eq!(centre(TrayStatus::Disconnected), [217, 45, 32, 255]);
         assert_eq!(centre(TrayStatus::Unknown), [90, 106, 118, 255]);
     }
 
