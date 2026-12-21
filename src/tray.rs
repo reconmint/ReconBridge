@@ -326,7 +326,7 @@ mod panel {
 
     /// Logical window size of the flyout (must match NativeOptions below).
     const PANEL_W: f32 = 380.0;
-    const PANEL_H: f32 = 600.0;
+    const PANEL_H: f32 = 740.0;
 
     // --- Win32 window control (visibility owned by the tray thread) ---
     #[allow(non_snake_case)]
@@ -890,9 +890,6 @@ mod panel {
                         .inner_margin(Margin::same(14)),
                 )
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
                     // Header: shield badge + title (+ invisible drag handle).
                     ui.horizontal(|ui| {
                         if let Some(tex) = &self.header_tex {
@@ -1238,7 +1235,6 @@ mod panel {
                         .size(11.0)
                         .color(MUTED),
                     );
-                        });
                 });
         }
     }
