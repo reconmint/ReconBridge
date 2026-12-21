@@ -277,85 +277,22 @@ mod panel {
     pub const PAPER_DEEP: Color32 = Color32::from_rgb(0xEF, 0xE9, 0xDC);
     pub const DANGER: Color32 = Color32::from_rgb(0xB4, 0x23, 0x18);
     pub const SUCCESS: Color32 = Color32::from_rgb(0x06, 0x76, 0x47);
+    pub const BRAND_MID: Color32 = Color32::from_rgb(0x0F, 0x8A, 0x72);
+    pub const SLATE_BG: Color32 = Color32::from_rgb(0xEE, 0xF2, 0xF6);
+    pub const SLATE_TEXT: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
+    pub const RED_ARC: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
 
     struct TrayApp {
         info: PanelInfo,
         on_refresh: Arc<dyn Fn() + Send + Sync>,
-        tray: Option<TrayIcon>,
-        status_id: tray_icon::menu::MenuId,
-        open_id: tray_icon::menu::MenuId,
-        quit_id: tray_icon::menu::MenuId,
-        visible: bool,
-        ever_focused: bool,
         header_tex: Option<egui::TextureHandle>,
-        shown_at: Option<std::time::Instant>,
-        positioned: bool,
+        control: Arc<TrayControl>,
+        tray: Option<TrayIcon>,
         last_status: TrayStatus,
-    }
-
-    /// Logical window size of the flyout (must match NativeOptions below).
-    const PANEL_W: f32 = 400.0;
-    const PANEL_H: f32 = 680.0;
-
-    /// Bottom-right outer position (logical px, above the taskbar) from
-    /// Win32 screen metrics. egui's screen_rect is unreliable before the
-    /// window is first shown, so query the OS directly.
-    fn bottom_right_outer_position() -> egui::Pos2 {
-        #[allow(non_snake_case)]
-        mod ffi {
-            extern "system" {
-                pub fn GetSystemMetrics(n_index: i32) -> i32;
-                pub fn GetDpiForSystem() -> u32;
-            }
-            pub const SM_CXSCREEN: i32 = 0;
-            pub const SM_CYSCREEN: i32 = 1;
-        }
-        unsafe {
-            let cx = ffi::GetSystemMetrics(ffi::SM_CXSCREEN) as f32;
-            let cy = ffi::GetSystemMetrics(ffi::SM_CYSCREEN) as f32;
-            let scale = (ffi::GetDpiForSystem() as f32) / 96.0;
-            if cx > 0.0 && cy > 0.0 && scale > 0.0 {
-                let logical_w = cx / scale;
-                let logical_h = cy / scale;
-                return egui::Pos2::new(
-                    (logical_w - PANEL_W - 14.0).max(0.0),
-                    (logical_h - PANEL_H - 56.0).max(0.0),
-                );
-            }
-        }
-        egui::Pos2::new(80.0, 80.0)
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mark {
-        Ok,
-        Bad,
-        Pending,
+        show_steps: bool,
     }
 
     impl TrayApp {
-        fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
-            self.visible = visible;
-            self.shown_at = visible.then_some(std::time::Instant::now());
-            if visible {
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-                    egui::WindowLevel::AlwaysOnTop,
-                ));
-            }
-            if visible && !self.positioned {
-                // Anchor bottom-right above the taskbar, like a flyout.
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
-                    bottom_right_outer_position(),
-                ));
-                self.positioned = true;
-            }
-            ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
-            if visible {
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-            ctx.request_repaint();
-        }
-
         fn apply_status_to_tray(&mut self, status: &TrayStatus) {
             if *status == self.last_status {
                 return;
@@ -369,31 +306,277 @@ mod panel {
                 }
             }
         }
+    }
 
-        fn poll_tray_events(&mut self, ctx: &egui::Context) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Ok,
+        Bad,
+        Pending,
+        Idle,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum GaugeKind {
+        Connected,
+        Disconnected,
+        Connecting,
+    }
+
+    /// Logical window size of the flyout (must match NativeOptions below).
+    const PANEL_W: f32 = 400.0;
+    const PANEL_H: f32 = 680.0;
+
+    // --- Win32 window control (visibility owned by the tray thread) ---
+    #[allow(non_snake_case)]
+    mod win {
+        use std::ffi::c_void;
+        pub type HWND = *mut c_void;
+        #[repr(C)]
+        pub struct RECT {
+            pub left: i32,
+            pub top: i32,
+            pub right: i32,
+            pub bottom: i32,
+        }
+        #[repr(C)]
+        pub struct POINT {
+            pub x: i32,
+            pub y: i32,
+        }
+        #[repr(C)]
+        pub struct MONITORINFOEXW {
+            pub cb_size: u32,
+            pub rc_monitor: RECT,
+            pub rc_work: RECT,
+            pub dw_flags: u32,
+            pub sz_device: [u16; 32],
+        }
+        extern "system" {
+            pub fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
+            pub fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> i32;
+            pub fn SetWindowPos(
+                hwnd: HWND,
+                hwnd_insert_after: HWND,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                u_flags: u32,
+            ) -> i32;
+            pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+            pub fn GetForegroundWindow() -> HWND;
+            pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
+            pub fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
+            pub fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MONITORINFOEXW) -> i32;
+        }
+        pub const SW_HIDE: i32 = 0;
+        pub const SW_SHOW: i32 = 5;
+        pub const HWND_TOPMOST: HWND = -1_isize as *mut c_void;
+        pub const SWP_NOSIZE: u32 = 0x0001;
+        pub const SWP_SHOWWINDOW: u32 = 0x0040;
+        pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    }
+
+    /// Owns tray-icon events + panel visibility on a dedicated thread, so
+    /// clicks work even while the egui window is hidden (egui may stop
+    /// pumping frames for hidden windows, which broke click handling).
+    pub struct TrayControl {
+        hwnd: std::sync::Mutex<isize>,
+        shown: std::sync::atomic::AtomicBool,
+        shown_at: std::sync::Mutex<Option<std::time::Instant>>,
+        tray_rect: std::sync::Mutex<Option<(i32, i32, i32, i32)>>,
+        connect_url: String,
+        status_id: tray_icon::menu::MenuId,
+        open_id: tray_icon::menu::MenuId,
+        quit_id: tray_icon::menu::MenuId,
+        show_on_start: bool,
+    }
+
+    impl TrayControl {
+        fn hwnd(&self) -> win::HWND {
+            self.hwnd.lock().map(|g| *g as win::HWND).unwrap_or(std::ptr::null_mut())
+        }
+
+        fn find_hwnd(&self) -> win::HWND {
+            let known = self.hwnd();
+            if !known.is_null() {
+                return known;
+            }
+            let title: Vec<u16> =
+                "ReconBridge".encode_utf16().chain(std::iter::once(0)).collect();
+            let h = unsafe { win::FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if !h.is_null() {
+                if let Ok(mut g) = self.hwnd.lock() {
+                    *g = h as isize;
+                }
+            }
+            h
+        }
+
+        pub fn hide(&self) {
+            let h = self.hwnd();
+            if !h.is_null() {
+                unsafe {
+                    win::ShowWindow(h, win::SW_HIDE);
+                }
+            }
+            self.shown.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        pub fn show(&self) {
+            let h = self.find_hwnd();
+            if h.is_null() {
+                return;
+            }
+            let mut wr = win::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe {
+                win::GetWindowRect(h, &mut wr);
+            }
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
+            let tray_rect = *self.tray_rect.lock().unwrap();
+            let (mut x, mut y) = match tray_rect {
+                // Anchor: right edge at tray icon right edge, bottom above icon.
+                Some((_, ty, tr, _)) => (tr - win_w, ty - win_h - 8),
+                // No tray rect known yet: default bottom-right of primary
+                // monitor work area (near the notification area).
+                None => {
+                    let work = work_area_at(0, 0);
+                    (work.2 - win_w - 14, work.3 - win_h - 14)
+                }
+            };
+            let (cx, cy) = match tray_rect {
+                Some((l, t, r, b)) => ((l + r) / 2, (t + b) / 2),
+                None => (x, y),
+            };
+            let work = work_area_at(cx, cy);
+            x = x.clamp(work.0, (work.2 - win_w).max(work.0));
+            y = y.clamp(work.1, (work.3 - win_h).max(work.1));
+            unsafe {
+                win::SetWindowPos(
+                    h,
+                    win::HWND_TOPMOST,
+                    x,
+                    y,
+                    0,
+                    0,
+                    win::SWP_NOSIZE | win::SWP_SHOWWINDOW,
+                );
+                win::SetForegroundWindow(h);
+            }
+            self.shown.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut g) = self.shown_at.lock() {
+                *g = Some(std::time::Instant::now());
+            }
+        }
+
+        fn toggle(&self) {
+            if self.shown.load(std::sync::atomic::Ordering::SeqCst) {
+                self.hide();
+            } else {
+                self.show();
+            }
+        }
+    }
+
+    fn work_area_at(x: i32, y: i32) -> (i32, i32, i32, i32) {
+        unsafe {
+            let mon = win::MonitorFromPoint(win::POINT { x, y }, win::MONITOR_DEFAULTTOPRIMARY);
+            let mut info = win::MONITORINFOEXW {
+                cb_size: std::mem::size_of::<win::MONITORINFOEXW>() as u32,
+                rc_monitor: win::RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                rc_work: win::RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                dw_flags: 0,
+                sz_device: [0; 32],
+            };
+            if win::GetMonitorInfoW(mon, &mut info) != 0 {
+                return (
+                    info.rc_work.left,
+                    info.rc_work.top,
+                    info.rc_work.right,
+                    info.rc_work.bottom,
+                );
+            }
+        }
+        (0, 0, 1920, 1080)
+    }
+
+    fn tray_event_thread(control: Arc<TrayControl>) {
+        use std::sync::atomic::Ordering;
+        let mut started = false;
+        loop {
+            if control.find_hwnd().is_null() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if !started {
+                started = true;
+                if control.show_on_start {
+                    control.show();
+                } else {
+                    control.hide();
+                }
+            }
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
                 debug_log(&format!("menu event: {ev:?}"));
-                if ev.id == self.quit_id {
+                if ev.id == control.quit_id {
                     std::process::exit(0);
-                } else if ev.id == self.open_id {
-                    let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
-                    let _ = crate::pairing::open_browser(&url);
-                } else if ev.id == self.status_id {
-                    self.set_visible(ctx, true);
+                } else if ev.id == control.open_id {
+                    let _ = crate::pairing::open_browser(&control.connect_url);
+                } else if ev.id == control.status_id {
+                    control.show();
                 }
             }
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                debug_log(&format!("tray event: {ev:?} visible={}", self.visible));
+                debug_log(&format!(
+                    "tray event: {ev:?} shown={}",
+                    control.shown.load(Ordering::SeqCst)
+                ));
+                let rect = match &ev {
+                    TrayIconEvent::Click { rect, .. }
+                    | TrayIconEvent::DoubleClick { rect, .. }
+                    | TrayIconEvent::Enter { rect, .. }
+                    | TrayIconEvent::Move { rect, .. }
+                    | TrayIconEvent::Leave { rect, .. } => Some((
+                        rect.position.x as i32,
+                        rect.position.y as i32,
+                        (rect.position.x + rect.size.width as f64) as i32,
+                        (rect.position.y + rect.size.height as f64) as i32,
+                    )),
+                    _ => None,
+                };
+                if let Some(r) = rect {
+                    if let Ok(mut g) = control.tray_rect.lock() {
+                        *g = Some(r);
+                    }
+                }
                 if let TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Left,
                     button_state: tray_icon::MouseButtonState::Up,
                     ..
                 } = ev
                 {
-                    let next = !self.visible;
-                    self.set_visible(ctx, next);
+                    control.toggle();
                 }
             }
+            // Focus-loss auto-hide with 1.5s grace.
+            if control.shown.load(Ordering::SeqCst)
+                && std::env::var_os("RECONBRIDGE_TRAY_NO_AUTOHIDE").is_none()
+            {
+                let elapsed_ok = control
+                    .shown_at
+                    .lock()
+                    .map(|g| g.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)))
+                    .unwrap_or(false);
+                if elapsed_ok {
+                    let fg = unsafe { win::GetForegroundWindow() };
+                    if fg != control.hwnd() {
+                        control.hide();
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
         }
     }
 
@@ -412,18 +595,13 @@ mod panel {
     }
 
     fn mark(ui: &mut egui::Ui, state: Mark) {
-        let fill = match state {
-            Mark::Ok => SUCCESS,
-            Mark::Bad => MARIGOLD,
-            Mark::Pending => MUTED,
-        };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
         let painter = ui.painter();
         let c = rect.center();
-        painter.circle_filled(c, 11.0, fill);
         match state {
             Mark::Ok => {
-                // Drawn check (the default font lacks a ✓ glyph).
+                painter.circle_filled(c, 11.0, SUCCESS);
+                // Drawn check (the default font lacks a checkmark glyph).
                 painter.line_segment(
                     [c + Vec2::new(-4.5, 0.5), c + Vec2::new(-1.5, 3.5)],
                     Stroke::new(2.0, Color32::WHITE),
@@ -434,22 +612,31 @@ mod panel {
                 );
             }
             Mark::Bad => {
-                painter.text(
-                    c,
-                    egui::Align2::CENTER_CENTER,
-                    "!",
-                    egui::FontId::proportional(12.0),
-                    Color32::WHITE,
-                );
+                // Danger circle with drawn X.
+                painter.circle_filled(c, 11.0, DANGER);
+                for (a, b) in [
+                    (Vec2::new(-3.5, -3.5), Vec2::new(3.5, 3.5)),
+                    (Vec2::new(-3.5, 3.5), Vec2::new(3.5, -3.5)),
+                ] {
+                    painter.line_segment([c + a, c + b], Stroke::new(2.0, Color32::WHITE));
+                }
             }
             Mark::Pending => {
-                painter.text(
-                    c,
-                    egui::Align2::CENTER_CENTER,
-                    "...",
-                    egui::FontId::proportional(10.0),
-                    Color32::WHITE,
-                );
+                // Rotating arc spinner on a faint track.
+                painter.circle_stroke(c, 9.0, Stroke::new(2.0, LINE));
+                let t = ui.ctx().input(|i| i.time);
+                let start = t * 4.0;
+                let pts: Vec<egui::Pos2> = (0..=10)
+                    .map(|i| {
+                        let a = start + (i as f64 / 10.0) * 4.2;
+                        c + Vec2::new(a.cos() as f32 * 9.0, a.sin() as f32 * 9.0)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, Stroke::new(2.5, BRAND)));
+            }
+            Mark::Idle => {
+                painter.circle_filled(c, 11.0, PAPER_DEEP);
+                painter.circle_filled(c, 4.0, MUTED);
             }
         }
     }
@@ -461,12 +648,24 @@ mod panel {
     }
 
     /// Semicircle gauge (Samsung-style) with the big status word centred.
-    fn gauge(ui: &mut egui::Ui, fraction: f32, c1: Color32, c2: Color32, word: &str, sub: &str) {
+    /// Connected: full gradient arc with hollow endpoint dots.
+    /// Connecting: partial gradient arc, trail dots + knob at the head,
+    /// small rotating spinner above the word.
+    /// Disconnected: full red arc with a warning triangle above the word.
+    fn gauge(
+        ui: &mut egui::Ui,
+        fraction: f32,
+        c1: Color32,
+        c2: Color32,
+        word: &str,
+        sub: &str,
+        kind: GaugeKind,
+    ) {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 134.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 150.0), egui::Sense::hover());
         let painter = ui.painter();
         let center = egui::Pos2::new(rect.center().x, rect.bottom() - 24.0);
-        let radius = (width / 2.0 - 16.0).min(66.0).max(40.0);
+        let radius = (width / 2.0 - 16.0).min(68.0).max(40.0);
         let pt = |t: f32| {
             let a = std::f32::consts::PI + t * std::f32::consts::PI;
             center + Vec2::new(a.cos() * radius, a.sin() * radius)
@@ -482,15 +681,76 @@ mod panel {
             let t1 = ((i + 1) as f32 / segs as f32).min(fraction);
             painter.line_segment([pt(t0), pt(t1)], Stroke::new(11.0, lerp_color(c1, c2, t0)));
         }
+        match kind {
+            GaugeKind::Connected => {
+                for end in [pt(0.0), pt(1.0)] {
+                    painter.circle_filled(end, 7.0, Color32::WHITE);
+                    painter.circle_stroke(end, 7.0, Stroke::new(2.5, SUCCESS));
+                }
+            }
+            GaugeKind::Connecting => {
+                // Trail dots behind the head + white knob with coloured ring.
+                for i in 1..=6u32 {
+                    let t = fraction - (i as f32) * 0.035;
+                    if t <= 0.0 {
+                        break;
+                    }
+                    let alpha = (200u8).saturating_sub((i as u8) * 28);
+                    let c = lerp_color(c1, c2, t);
+                    painter.circle_filled(
+                        pt(t),
+                        4.5 - (i as f32) * 0.4,
+                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                    );
+                }
+                let head = pt(fraction);
+                painter.circle_filled(head, 8.0, Color32::WHITE);
+                painter.circle_stroke(head, 8.0, Stroke::new(3.0, c2));
+                // Small rotating spinner above the word.
+                let sc = center + Vec2::new(0.0, -42.0);
+                let t = ui.ctx().input(|i| i.time);
+                let start = t * 4.5;
+                let pts: Vec<egui::Pos2> = (0..=12)
+                    .map(|i| {
+                        let a = start + (i as f64 / 12.0) * 4.2;
+                        sc + Vec2::new(a.cos() as f32 * 9.0, a.sin() as f32 * 9.0)
+                    })
+                    .collect();
+                painter.circle_stroke(sc, 9.0, Stroke::new(2.0, LINE));
+                painter.add(egui::Shape::line(pts, Stroke::new(2.5, BRAND_MID)));
+            }
+            GaugeKind::Disconnected => {
+                // Warning triangle above the word.
+                let tc = center + Vec2::new(0.0, -38.0);
+                let tri = [
+                    tc + Vec2::new(0.0, -11.0),
+                    tc + Vec2::new(10.0, 8.0),
+                    tc + Vec2::new(-10.0, 8.0),
+                    tc + Vec2::new(0.0, -11.0),
+                ];
+                painter.add(egui::Shape::line(tri.to_vec(), Stroke::new(2.5, RED_ARC)));
+                painter.text(
+                    tc + Vec2::new(0.0, 2.0),
+                    egui::Align2::CENTER_CENTER,
+                    "!",
+                    egui::FontId::proportional(13.0),
+                    RED_ARC,
+                );
+            }
+        }
+        let word_y = match kind {
+            GaugeKind::Connected => -10.0,
+            _ => -12.0,
+        };
         painter.text(
-            center + Vec2::new(0.0, -14.0),
+            center + Vec2::new(0.0, word_y),
             egui::Align2::CENTER_CENTER,
             word,
             egui::FontId::proportional(21.0),
             INK,
         );
         painter.text(
-            center + Vec2::new(0.0, 9.0),
+            center + Vec2::new(0.0, word_y + 21.0),
             egui::Align2::CENTER_CENTER,
             sub,
             egui::FontId::proportional(11.5),
@@ -502,14 +762,18 @@ mod panel {
         let (fill, fg) = match ok {
             Some(true) => (BRAND_LIGHT, BRAND_DARK),
             Some(false) => (MARIGOLD_LIGHT, MARIGOLD_DARK),
-            None => (PAPER_DEEP, MUTED),
+            None => (SLATE_BG, SLATE_TEXT),
         };
         egui::Frame::new()
             .fill(fill)
             .corner_radius(CornerRadius::same(20))
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                ui.label(RichText::new(label).size(11.5).strong().color(fg));
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3.5, fg);
+                    ui.label(RichText::new(label).size(11.5).strong().color(fg));
+                });
             });
     }
 
@@ -525,8 +789,9 @@ mod panel {
     fn check_row(ui: &mut egui::Ui, state: Mark, title: &str, detail: &str, right: &str) {
         let right_color = match state {
             Mark::Ok => SUCCESS,
-            Mark::Bad => MARIGOLD_DARK,
-            Mark::Pending => MUTED,
+            Mark::Bad => DANGER,
+            Mark::Pending => MARIGOLD_DARK,
+            Mark::Idle => MUTED,
         };
         ui.horizontal(|ui| {
             mark(ui, state);
@@ -547,34 +812,20 @@ mod panel {
 
     impl eframe::App for TrayApp {
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-            ctx.request_repaint_after(Duration::from_millis(400));
-            if self.visible && !self.positioned {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
-                    bottom_right_outer_position(),
-                ));
-                self.positioned = true;
-            }
-            self.poll_tray_events(ctx);
             let status = current_status();
+            ctx.request_repaint_after(Duration::from_millis(if matches!(
+                status,
+                TrayStatus::Unknown
+            ) {
+                50
+            } else {
+                400
+            }));
             self.apply_status_to_tray(&status);
 
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.set_visible(ctx, false);
-            }
-            // Flyout behaviour: clicking away hides the panel back to the tray.
-            let focused = ctx.input(|i| i.viewport().focused);
-            if focused == Some(true) {
-                self.ever_focused = true;
-            } else if focused == Some(false)
-                && std::env::var_os("RECONBRIDGE_TRAY_NO_AUTOHIDE").is_none()
-                && self.visible
-                && self.ever_focused
-                && self
-                    .shown_at
-                    .is_some_and(|t| t.elapsed() > Duration::from_millis(1500))
-            {
-                self.set_visible(ctx, false);
+                self.control.hide();
             }
 
             // Company NAMES are deliberately not shown in the panel (privacy:
@@ -627,7 +878,7 @@ mod panel {
                     ui.add_space(12.0);
 
                     // Gauge hero (Samsung-style arc) + glanceable status pills.
-                    let (frac, gc1, gc2, hero_word, hero_sub) = match &status {
+                    let (frac, gc1, gc2, hero_word, hero_sub, kind) = match &status {
                         TrayStatus::Connected { .. } => (
                             1.0f32,
                             BRAND,
@@ -637,25 +888,34 @@ mod panel {
                                 "Port 9000 is open — no company reported yet".to_string()
                             } else {
                                 format!(
-                                    "Port 9000 open · {} compan{} loaded",
+                                    "Port 9000 is open · {} compan{} loaded",
                                     names.len(),
                                     if names.len() == 1 { "y" } else { "ies" }
                                 )
                             },
+                            GaugeKind::Connected,
                         ),
                         TrayStatus::Disconnected => (
-                            0.3f32,
-                            MARIGOLD,
-                            MARIGOLD,
-                            "Not connected".to_string(),
-                            "TallyPrime not reachable — steps below".to_string(),
+                            1.0f32,
+                            RED_ARC,
+                            DANGER,
+                            "Disconnected".to_string(),
+                            if !self.info.installed {
+                                "TallyPrime not found · Port 9000 closed".to_string()
+                            } else if !self.info.running {
+                                "TallyPrime not running · Port 9000 closed".to_string()
+                            } else {
+                                "Port 9000 closed — enable the HTTP server".to_string()
+                            },
+                            GaugeKind::Disconnected,
                         ),
                         TrayStatus::Unknown => (
-                            0.12f32,
-                            MUTED,
-                            MUTED,
-                            "Checking…".to_string(),
-                            format!("Connecting to {}", self.info.tally_url),
+                            0.62f32,
+                            BRAND_MID,
+                            MARIGOLD,
+                            "Connecting…".to_string(),
+                            "Verifying Port 9000 · checking TallyPrime…".to_string(),
+                            GaugeKind::Connecting,
                         ),
                     };
                     egui::Frame::new()
@@ -670,44 +930,26 @@ mod panel {
                             color: Color32::from_black_alpha(18),
                         })
                         .show(ui, |ui| {
-                            gauge(ui, frac, gc1, gc2, &hero_word, &hero_sub);
+                            gauge(ui, frac, gc1, gc2, &hero_word, &hero_sub, kind);
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                pill(
-                                    ui,
-                                    Some(self.info.installed),
-                                    if self.info.installed {
-                                        "Found"
-                                    } else {
-                                        "Not found"
-                                    },
-                                );
-                                pill(
-                                    ui,
-                                    Some(self.info.running),
-                                    if self.info.running {
-                                        "Running"
-                                    } else {
-                                        "Not running"
-                                    },
-                                );
-                                pill(
-                                    ui,
-                                    if connected {
-                                        Some(true)
-                                    } else if matches!(status, TrayStatus::Unknown) {
-                                        None
-                                    } else {
-                                        Some(false)
-                                    },
-                                    if connected {
-                                        "Port 9000 open"
-                                    } else if matches!(status, TrayStatus::Unknown) {
-                                        "Port 9000 …"
-                                    } else {
-                                        "Port 9000 closed"
-                                    },
-                                );
+                                match &status {
+                                    TrayStatus::Connected { .. } => {
+                                        pill(ui, Some(true), "Found");
+                                        pill(ui, Some(self.info.running), if self.info.running { "Running" } else { "Not running" });
+                                        pill(ui, Some(true), "Port 9000 open");
+                                    }
+                                    TrayStatus::Disconnected => {
+                                        pill(ui, Some(self.info.installed), if self.info.installed { "Found" } else { "Not found" });
+                                        pill(ui, Some(self.info.running), if self.info.running { "Running" } else if self.info.installed { "Stopped" } else { "Not running" });
+                                        pill(ui, Some(false), "Port 9000 closed");
+                                    }
+                                    TrayStatus::Unknown => {
+                                        pill(ui, None, "Checking…");
+                                        pill(ui, None, "Verifying…");
+                                        pill(ui, None, "Scanning Port 9000");
+                                    }
+                                }
                             });
                         });
                     ui.add_space(14.0);
@@ -743,18 +985,20 @@ mod panel {
                                 } else if self.info.installed {
                                     Mark::Bad
                                 } else {
-                                    Mark::Pending
+                                    Mark::Idle
                                 },
                                 "2 · TallyPrime running",
                                 if self.info.running {
                                     "TallyPrime is open"
+                                } else if self.info.installed {
+                                    "TallyPrime is not open or running"
                                 } else {
                                     "Open TallyPrime when you want to push"
                                 },
                                 if self.info.running {
                                     "Running"
                                 } else if self.info.installed {
-                                    "Not running"
+                                    "Stopped"
                                 } else {
                                     "—"
                                 },
@@ -772,7 +1016,7 @@ mod panel {
                                     Mark::Ok
                                 } else {
                                     match status {
-                                        TrayStatus::Unknown => Mark::Pending,
+                                        TrayStatus::Unknown => Mark::Idle,
                                         _ => Mark::Bad,
                                     }
                                 },
@@ -786,11 +1030,61 @@ mod panel {
                                     "Closed"
                                 },
                             );
-                            row(ui, "DEVICE", &format!("{} · paired", self.info.device_name));
+                            row(
+                                ui,
+                                "DEVICE",
+                                &format!(
+                                    "{} · {}",
+                                    self.info.device_name,
+                                    if connected {
+                                        "paired"
+                                    } else if matches!(status, TrayStatus::Unknown) {
+                                        "checking…"
+                                    } else {
+                                        "disconnected"
+                                    }
+                                ),
+                            );
+                            if matches!(status, TrayStatus::Disconnected) {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(16.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let p = ui.painter();
+                                    let c = rect.center();
+                                    p.add(egui::Shape::line(
+                                        vec![
+                                            c + Vec2::new(0.0, -7.0),
+                                            c + Vec2::new(7.0, 6.0),
+                                            c + Vec2::new(-7.0, 6.0),
+                                            c + Vec2::new(0.0, -7.0),
+                                        ],
+                                        Stroke::new(1.8, MARIGOLD_DARK),
+                                    ));
+                                    p.text(
+                                        c + Vec2::new(0.0, 1.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        "!",
+                                        egui::FontId::proportional(9.0),
+                                        MARIGOLD_DARK,
+                                    );
+                                    ui.label(
+                                        RichText::new(if self.info.installed {
+                                            "Please open TallyPrime and ensure Port 9000 is enabled."
+                                        } else {
+                                            "Please install TallyPrime, then enable Port 9000."
+                                        })
+                                        .size(12.0)
+                                        .color(INK),
+                                    );
+                                });
+                            }
                         });
                     ui.add_space(10.0);
 
-                    if !connected {
+                    if matches!(status, TrayStatus::Disconnected) && self.show_steps {
                         let dummy = crate::tally_detect::TallyInstall {
                             exe_path: std::path::PathBuf::from("tally.exe"),
                             version: String::new(),
@@ -812,29 +1106,67 @@ mod panel {
                         ui.add_space(10.0);
                     }
 
-                    // Actions: full-width primary, secondary check.
+                    // Actions (state-aware, per reference states).
                     let full_w = ui.available_width();
-                    let connect = Button::new(RichText::new("Open ReconMint").size(14.0).strong().color(Color32::WHITE))
-                        .fill(BRAND)
+                    if matches!(status, TrayStatus::Unknown) {
+                        let b = Button::new(RichText::new("Connecting…").size(14.0).strong().color(Color32::WHITE))
+                            .fill(BRAND)
+                            .min_size(Vec2::new(full_w, 42.0))
+                            .corner_radius(CornerRadius::same(10));
+                        ui.add(b);
+                        ui.add_space(8.0);
+                        let cancel = Button::new(RichText::new("Cancel").size(13.5).color(INK))
+                            .fill(PAPER_LIGHT)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .min_size(Vec2::new(full_w, 42.0))
+                            .corner_radius(CornerRadius::same(10));
+                        if ui.add(cancel).clicked() {
+                            self.control.hide();
+                        }
+                    } else if connected {
+                        let connect = Button::new(RichText::new("Open ReconMint").size(14.0).strong().color(Color32::WHITE))
+                            .fill(BRAND)
+                            .min_size(Vec2::new(full_w, 42.0))
+                            .corner_radius(CornerRadius::same(10));
+                        if ui.add(connect).clicked() {
+                            let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
+                            let _ = crate::pairing::open_browser(&url);
+                        }
+                        ui.add_space(8.0);
+                        let check = Button::new(RichText::new("Check again").size(13.5).color(INK))
+                            .fill(PAPER_LIGHT)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .min_size(Vec2::new(140.0, 40.0))
+                            .corner_radius(CornerRadius::same(10));
+                        if ui.add(check).clicked() {
+                            (self.on_refresh)();
+                        }
+                    } else {
+                        let retry = Button::new(RichText::new("Retry Connection").size(14.0).strong().color(Color32::WHITE))
+                            .fill(BRAND)
+                            .min_size(Vec2::new(full_w, 42.0))
+                            .corner_radius(CornerRadius::same(10));
+                        if ui.add(retry).clicked() {
+                            (self.on_refresh)();
+                        }
+                        ui.add_space(8.0);
+                        let trouble = Button::new(
+                            RichText::new(if self.show_steps { "Hide steps" } else { "Troubleshoot" })
+                                .size(13.5)
+                                .color(MARIGOLD_DARK),
+                        )
+                        .fill(PAPER_LIGHT)
+                        .stroke(Stroke::new(1.0, MARIGOLD))
                         .min_size(Vec2::new(full_w, 42.0))
                         .corner_radius(CornerRadius::same(10));
-                    if ui.add(connect).clicked() {
-                        let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
-                        let _ = crate::pairing::open_browser(&url);
-                    }
-                    ui.add_space(8.0);
-                    let check = Button::new(RichText::new("Check again").size(13.5).color(INK))
-                        .fill(PAPER_LIGHT)
-                        .stroke(Stroke::new(1.0, LINE))
-                        .min_size(Vec2::new(140.0, 40.0))
-                        .corner_radius(CornerRadius::same(10));
-                    if ui.add(check).clicked() {
-                        (self.on_refresh)();
+                        if ui.add(trouble).clicked() {
+                            self.show_steps = !self.show_steps;
+                        }
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new("Hide").size(12.5).color(MUTED)).frame(false)).clicked() {
-                            self.set_visible(ctx, false);
+                            self.control.hide();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -899,19 +1231,29 @@ mod panel {
 
         let show_on_start = std::env::var_os("RECONBRIDGE_TRAY_SHOW").is_some_and(|v| v != "0");
         let header_rgba = super::app_icon_rgba(96);
-        let mut app = TrayApp {
-            info,
-            on_refresh: Arc::new(on_refresh),
-            tray: Some(tray),
+        let control = Arc::new(TrayControl {
+            hwnd: std::sync::Mutex::new(0),
+            shown: std::sync::atomic::AtomicBool::new(false),
+            shown_at: std::sync::Mutex::new(None),
+            tray_rect: std::sync::Mutex::new(None),
+            connect_url: format!("{}/connect", info.api_base.trim_end_matches('/')),
             status_id: status_item.id().clone(),
             open_id: open_item.id().clone(),
             quit_id: quit_item.id().clone(),
-            visible: show_on_start,
-            ever_focused: false,
+            show_on_start,
+        });
+        {
+            let c = control.clone();
+            std::thread::spawn(move || tray_event_thread(c));
+        }
+        let mut app = TrayApp {
+            info,
+            on_refresh: Arc::new(on_refresh),
             header_tex: None,
-            shown_at: show_on_start.then_some(std::time::Instant::now()),
-            positioned: false,
+            control,
+            tray: Some(tray),
             last_status: initial,
+            show_steps: true,
         };
 
         let options = eframe::NativeOptions {
@@ -921,7 +1263,9 @@ mod panel {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_window_level(egui::WindowLevel::AlwaysOnTop)
-                .with_visible(show_on_start),
+                // Always egui-visible; the tray thread owns real visibility
+                // via Win32 (hidden windows stop egui frame pumping).
+                .with_visible(true),
             ..Default::default()
         };
         // Tray is up: detach from any console so no command prompt is shown.
