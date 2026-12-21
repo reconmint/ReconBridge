@@ -14,3 +14,4 @@ pub mod pairing;
 pub mod result;
 pub mod tally;
 pub mod tally_detect;
+pub mod tray;
