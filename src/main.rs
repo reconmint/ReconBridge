@@ -113,6 +113,10 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
     if !cfg.is_paired() {
         println!("This PC is not paired with ReconMint yet.");
         perform_pairing(&api, &mut cfg, &path, cli.no_open)?;
+    } else {
+        // Paired before encryption existed (or registration failed earlier):
+        // make sure a keypair exists and the server knows the public key.
+        ensure_and_register_device_key(&api, &mut cfg, &path);
     }
 
     println!("ReconBridge {APP_VERSION} running.");
@@ -187,6 +191,24 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
     }
 }
 
+/// Ensure this device has an X25519 keypair and register the public key
+/// with the server (idempotent; best effort — jobs fall back to legacy
+/// plaintext delivery until registration succeeds).
+fn ensure_and_register_device_key(api: &BridgeApi, cfg: &mut Config, path: &Path) {
+    if cfg.ensure_device_keypair() {
+        if let Err(err) = cfg.save(path) {
+            eprintln!("Could not save device encryption key: {err:#}");
+        }
+    }
+    if let Some(public_key_b64) = cfg.device_public_key_b64.clone() {
+        if let Err(err) = api.register_public_key(&cfg.device_token, &public_key_b64) {
+            eprintln!(
+                "Could not register device encryption key (will retry next run): {err:#}"
+            );
+        }
+    }
+}
+
 fn perform_pairing(api: &BridgeApi, cfg: &mut Config, path: &Path, no_open: bool) -> Result<()> {
     println!(
         "Starting device pairing with ReconMint ({})...",
@@ -208,12 +230,20 @@ fn perform_pairing(api: &BridgeApi, cfg: &mut Config, path: &Path, no_open: bool
     }
     let token = poll_pairing(api, &start, sleep)?;
     cfg.device_token = token;
+    // Fresh pairing = fresh device keypair (old key material is replaced).
+    cfg.device_private_key_sealed = None;
+    cfg.device_private_key_b64 = None;
+    cfg.device_public_key_b64 = None;
     cfg.save(path)
         .with_context(|| format!("Failed to save pairing token to {}", path.display()))?;
+    ensure_and_register_device_key(api, cfg, path);
     println!(
         "Paired successfully. Device token saved to {}.",
         path.display()
     );
+    for line in reconmint_bridge::signing::self_check_lines() {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -246,6 +276,9 @@ fn cmd_status(cli: Cli, path: PathBuf, cfg: Config) -> Result<()> {
     let tally = TallyClient::new(&tally_url)?;
 
     println!("Config path : {}", path.display());
+    for line in reconmint_bridge::signing::self_check_lines() {
+        println!("{line}");
+    }
     println!("API base    : {}", api_base);
     println!("Device name : {}", cfg.device_name);
     if cfg.is_paired() {
@@ -423,6 +456,8 @@ fn run_loop(api: &BridgeApi, tally: &TallyClient, cfg: &Config) -> Result<()> {
     let mut network_backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
     let mut rate_backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(120));
     let mut auth_backoff = Backoff::new(Duration::from_secs(30), Duration::from_secs(300));
+    // Unsealed once for the session; never persists beyond this process.
+    let device_private_key = cfg.device_private_key();
 
     loop {
         // Local Tally ping every 3s keeps the panel/dot/tooltip fresh;
@@ -451,7 +486,8 @@ fn run_loop(api: &BridgeApi, tally: &TallyClient, cfg: &Config) -> Result<()> {
                     format!("{} ({})", job.job_id, job.filename)
                 };
                 println!("[{}] Claimed job {}", now_hms(), label);
-                let result = process_job_package(tally, &job);
+                let result =
+                    process_job_package(tally, &job, device_private_key.as_ref());
                 println!(
                     "[{}] Job {}: {} (created={} altered={} errors={} exceptions={})",
                     now_hms(),

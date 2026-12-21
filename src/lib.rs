@@ -8,10 +8,12 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod crypto;
 pub mod job;
 pub mod package;
 pub mod pairing;
 pub mod result;
+pub mod signing;
 pub mod tally;
 pub mod tally_detect;
 pub mod tray;
