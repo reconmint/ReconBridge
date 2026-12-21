@@ -362,11 +362,17 @@ mod panel {
             pub fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
             pub fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MONITORINFOEXW) -> i32;
             pub fn GetCursorPos(lp_point: *mut POINT) -> i32;
+            pub fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
+            pub fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
         }
         pub const SW_HIDE: i32 = 0;
+        pub const GWL_EXSTYLE: i32 = -20;
+        pub const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+        pub const WS_EX_APPWINDOW: isize = 0x0004_0000;
         pub const HWND_TOPMOST: HWND = -1_isize as *mut c_void;
         pub const SWP_NOSIZE: u32 = 0x0001;
         pub const SWP_SHOWWINDOW: u32 = 0x0040;
+        pub const SWP_FRAMECHANGED: u32 = 0x0020;
         pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     }
 
@@ -402,6 +408,7 @@ mod panel {
                 if let Ok(mut g) = self.hwnd.lock() {
                     *g = h as isize;
                 }
+                self.apply_toolwindow_style(h);
             }
             h
         }
@@ -416,11 +423,67 @@ mod panel {
             self.shown.store(false, std::sync::atomic::Ordering::SeqCst);
         }
 
+        /// Tool-window style: no taskbar button, no Alt-Tab entry (tray-only app).
+        fn apply_toolwindow_style(&self, h: win::HWND) {
+            unsafe {
+                let ex = win::GetWindowLongPtrW(h, win::GWL_EXSTYLE);
+                let updated = (ex & !win::WS_EX_APPWINDOW) | win::WS_EX_TOOLWINDOW;
+                if updated != ex {
+                    win::SetWindowLongPtrW(h, win::GWL_EXSTYLE, updated);
+                    // SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOSIZE
+                    win::SetWindowPos(
+                        h,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        win::SWP_FRAMECHANGED | 0x0002 | 0x0004 | win::SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+
+        /// Keep the current top fixed when height changes (grow downward),
+        /// clamped so the bottom never leaves the tray monitor's work area.
+        pub fn reposition_top(&self, new_h_logical: f32, scale: f32) {
+            let h = self.hwnd();
+            if h.is_null() {
+                return;
+            }
+            let mut wr = win::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe {
+                win::GetWindowRect(h, &mut wr);
+            }
+            let win_w = wr.right - wr.left;
+            let tray_rect = *self.tray_rect.lock().unwrap();
+            let (cx, cy) = match tray_rect {
+                Some((l, t, r, b)) => ((l + r) / 2, (t + b) / 2),
+                None => cursor_pos(),
+            };
+            let work = work_area_at(cx, cy);
+            let new_h = (new_h_logical * scale) as i32;
+            let x = (work.2 - win_w - 10).clamp(work.0, (work.2 - win_w).max(work.0));
+            let y = wr.top.min(work.3 - new_h).max(work.1);
+            unsafe {
+                win::SetWindowPos(
+                    h,
+                    win::HWND_TOPMOST,
+                    x,
+                    y,
+                    0,
+                    0,
+                    win::SWP_NOSIZE | win::SWP_SHOWWINDOW,
+                );
+            }
+        }
+
         pub fn show(&self) {
             let h = self.find_hwnd();
             if h.is_null() {
                 return;
             }
+            self.apply_toolwindow_style(h);
             let mut wr = win::RECT { left: 0, top: 0, right: 0, bottom: 0 };
             unsafe {
                 win::GetWindowRect(h, &mut wr);
@@ -861,7 +924,10 @@ mod panel {
                     .shown
                     .load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    self.control.show();
+                    // Grow downward from the current top (clamped to the
+                    // work area) rather than re-anchoring upward.
+                    self.control
+                        .reposition_top(self.last_h, ctx.pixels_per_point());
                 }
             }
             if ctx.input(|i| i.viewport().close_requested()) {
