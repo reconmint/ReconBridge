@@ -633,6 +633,7 @@ mod panel {
         let initial = current_status();
         let (rgba, w, h) = make_icon_rgba_for(&initial);
         let tray = TrayIconBuilder::new()
+            .with_menu_on_left_click(false)
             .with_menu(Box::new(menu))
             .with_tooltip(tooltip_for(&initial))
             .with_icon(Icon::from_rgba(rgba, w, h)?)
