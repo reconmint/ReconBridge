@@ -632,6 +632,107 @@ mod panel {
         resp
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum IconKind {
+        Open,
+        Hide,
+        Exit,
+    }
+
+    /// Icon-only button: `width` x 40, brand-filled when `primary`.
+    fn icon_button(
+        ui: &mut egui::Ui,
+        kind: IconKind,
+        primary: bool,
+        width: f32,
+        phase: Option<f32>,
+    ) -> egui::Response {
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width, 40.0), egui::Sense::click());
+        let painter = ui.painter();
+        let fill = if primary {
+            if resp.hovered() { BRAND_DARK } else { BRAND }
+        } else if resp.hovered() {
+            BRAND_LIGHT
+        } else {
+            PAPER_LIGHT
+        };
+        painter.rect_filled(rect, CornerRadius::same(10), fill);
+        if !primary {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0, LINE),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let fg = if primary {
+            Color32::WHITE
+        } else if matches!(kind, IconKind::Exit) {
+            DANGER
+        } else {
+            INK
+        };
+        let c = rect.center();
+        let _ = phase;
+        match kind {
+            IconKind::Open => {
+                // External-link: box (open at top-right) + NE arrow.
+                let box_pts = vec![
+                    c + Vec2::new(-7.0, -2.0),
+                    c + Vec2::new(-7.0, 7.0),
+                    c + Vec2::new(7.0, 7.0),
+                    c + Vec2::new(7.0, 1.0),
+                ];
+                painter.add(egui::Shape::line(box_pts, Stroke::new(2.0, fg)));
+                painter.line_segment(
+                    [c + Vec2::new(-1.0, 1.0), c + Vec2::new(7.0, -7.0)],
+                    Stroke::new(2.0, fg),
+                );
+                painter.add(egui::Shape::line(
+                    vec![
+                        c + Vec2::new(1.0, -7.0),
+                        c + Vec2::new(7.0, -7.0),
+                        c + Vec2::new(7.0, -1.0),
+                    ],
+                    Stroke::new(2.0, fg),
+                ));
+            }
+            IconKind::Hide => {
+                // Chevron-down.
+                painter.add(egui::Shape::line(
+                    vec![
+                        c + Vec2::new(-7.0, -3.0),
+                        c + Vec2::new(0.0, 4.0),
+                        c + Vec2::new(7.0, -3.0),
+                    ],
+                    Stroke::new(2.2, fg),
+                ));
+            }
+            IconKind::Exit => {
+                // Power symbol: arc with top gap + vertical stem.
+                let start = -std::f32::consts::FRAC_PI_2 + 0.7;
+                let pts: Vec<egui::Pos2> = (0..=20)
+                    .map(|i| {
+                        let a = start + (i as f32 / 20.0) * (std::f32::consts::TAU - 1.4);
+                        c + Vec2::new(a.cos() * 8.0, a.sin() * 8.0)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, Stroke::new(2.2, fg)));
+                painter.line_segment(
+                    [c + Vec2::new(0.0, -10.0), c + Vec2::new(0.0, -2.0)],
+                    Stroke::new(2.2, fg),
+                );
+            }
+        }
+        let label = match kind {
+            IconKind::Open => "Open ReconMint",
+            IconKind::Hide => "Hide",
+            IconKind::Exit => "Exit ReconBridge",
+        };
+        resp.on_hover_text(label)
+    }
+
     fn mark(ui: &mut egui::Ui, state: Mark) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
         let painter = ui.painter();
@@ -1149,7 +1250,7 @@ mod panel {
                         ui.add_space(10.0);
                     }
 
-                    // Actions (state-aware, per reference states).
+                    // Actions: one line — primary (flex) + refresh + hide + exit icons.
                     let full_w = ui.available_width();
                     let refresh_phase = self
                         .refresh_started
@@ -1157,51 +1258,51 @@ mod panel {
                             let e = t.elapsed();
                             (e < Duration::from_millis(900)).then_some(e.as_secs_f32() * 10.0)
                         });
-                    if matches!(status, TrayStatus::Unknown) {
-                        let b = Button::new(RichText::new("Connecting…").size(14.0).strong().color(Color32::WHITE))
-                            .fill(BRAND)
-                            .min_size(Vec2::new(full_w, 40.0))
-                            .corner_radius(CornerRadius::same(10));
-                        ui.add(b);
-                        ui.add_space(8.0);
-                        let cancel = Button::new(RichText::new("Cancel").size(13.5).color(INK))
-                            .fill(PAPER_LIGHT)
-                            .stroke(Stroke::new(1.0, LINE))
-                            .min_size(Vec2::new(full_w, 40.0))
-                            .corner_radius(CornerRadius::same(10));
-                        if ui.add(cancel).clicked() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        match &status {
+                            TrayStatus::Unknown => {
+                                let b = Button::new(RichText::new("Connecting…").size(13.5).strong().color(Color32::WHITE))
+                                    .fill(BRAND)
+                                    .min_size(Vec2::new(full_w - 100.0, 40.0))
+                                    .corner_radius(CornerRadius::same(10));
+                                ui.add(b);
+                            }
+                            TrayStatus::Connected { .. } => {
+                                if icon_button(ui, IconKind::Open, true, full_w - 150.0, None)
+                                    .clicked()
+                                {
+                                    let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
+                                    let _ = crate::pairing::open_browser(&url);
+                                }
+                            }
+                            TrayStatus::Disconnected => {
+                                let retry = Button::new(RichText::new("Retry Connection").size(13.5).strong().color(Color32::WHITE))
+                                    .fill(BRAND)
+                                    .min_size(Vec2::new(full_w - 150.0, 40.0))
+                                    .corner_radius(CornerRadius::same(10));
+                                if ui.add(retry).clicked() {
+                                    self.refresh_started = Some(std::time::Instant::now());
+                                    (self.on_refresh)();
+                                }
+                            }
+                        }
+                        if !matches!(status, TrayStatus::Unknown)
+                            && refresh_button(ui, refresh_phase)
+                                .on_hover_text("Check again")
+                                .clicked()
+                        {
+                            self.refresh_started = Some(std::time::Instant::now());
+                            (self.on_refresh)();
+                        }
+                        if icon_button(ui, IconKind::Hide, false, 42.0, None).clicked() {
                             self.control.hide();
                         }
-                    } else if connected {
-                        ui.horizontal(|ui| {
-                            let connect = Button::new(RichText::new("Open ReconMint").size(14.0).strong().color(Color32::WHITE))
-                                .fill(BRAND)
-                                .min_size(Vec2::new(full_w - 50.0, 40.0))
-                                .corner_radius(CornerRadius::same(10));
-                            if ui.add(connect).clicked() {
-                                let url = format!("{}/connect", self.info.api_base.trim_end_matches('/'));
-                                let _ = crate::pairing::open_browser(&url);
-                            }
-                            if refresh_button(ui, refresh_phase).clicked() {
-                                self.refresh_started = Some(std::time::Instant::now());
-                                (self.on_refresh)();
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            let retry = Button::new(RichText::new("Retry Connection").size(14.0).strong().color(Color32::WHITE))
-                                .fill(BRAND)
-                                .min_size(Vec2::new(full_w - 50.0, 40.0))
-                                .corner_radius(CornerRadius::same(10));
-                            if ui.add(retry).clicked() {
-                                self.refresh_started = Some(std::time::Instant::now());
-                                (self.on_refresh)();
-                            }
-                            if refresh_button(ui, refresh_phase).clicked() {
-                                self.refresh_started = Some(std::time::Instant::now());
-                                (self.on_refresh)();
-                            }
-                        });
+                        if icon_button(ui, IconKind::Exit, false, 42.0, None).clicked() {
+                            std::process::exit(0);
+                        }
+                    });
+                    if matches!(status, TrayStatus::Disconnected) {
                         ui.add_space(8.0);
                         let trouble = Button::new(
                             RichText::new(if self.show_steps { "Hide steps" } else { "Troubleshoot" })
@@ -1210,27 +1311,12 @@ mod panel {
                         )
                         .fill(PAPER_LIGHT)
                         .stroke(Stroke::new(1.0, MARIGOLD))
-                        .min_size(Vec2::new(full_w, 40.0))
+                        .min_size(Vec2::new(full_w, 38.0))
                         .corner_radius(CornerRadius::same(10));
                         if ui.add(trouble).clicked() {
                             self.show_steps = !self.show_steps;
                         }
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("Hide").size(12.5).color(MUTED)).frame(false)).clicked() {
-                            self.control.hide();
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(egui::Button::new(RichText::new("Exit ReconBridge").size(12.5).color(DANGER)).frame(false))
-                                .clicked()
-                            {
-                                std::process::exit(0);
-                            }
-                        });
-                    });
-
                     ui.add_space(10.0);
                     ui.separator();
                     ui.label(
