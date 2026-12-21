@@ -849,6 +849,12 @@ mod panel {
     }
 
     impl eframe::App for TrayApp {
+        /// Fully transparent clear colour so the flyout's rounded corners
+        /// show the desktop instead of black.
+        fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+            [0.0, 0.0, 0.0, 0.0]
+        }
+
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             let status = current_status();
             let refreshing = self
