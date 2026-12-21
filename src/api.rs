@@ -140,6 +140,17 @@ impl PairPollResponse {
     }
 }
 
+/// Encrypted job package (X25519 + ChaCha20-Poly1305, see crate::crypto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedPackage {
+    #[serde(default)]
+    pub ephemeral_public_b64: String,
+    #[serde(default)]
+    pub nonce_b64: String,
+    #[serde(default)]
+    pub ciphertext_b64: String,
+}
+
 /// One queued Tally push job claimed from ReconMint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
@@ -152,6 +163,10 @@ pub struct Job {
     pub filename: String,
     #[serde(default)]
     pub package_b64: String,
+    /// Present when the server encrypted the package to this device's
+    /// registered public key; `package_b64` is then empty.
+    #[serde(default)]
+    pub encrypted_package: Option<EncryptedPackage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,12 +175,20 @@ struct ClaimResponse {
     job: Option<Job>,
 }
 
+/// One loaded TallyPrime company synced for convert-page prefill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanyDetail {
+    pub name: String,
+    #[serde(default)]
+    pub gstin: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatPayload {
     pub app_version: String,
     pub tally_url: String,
     pub tally_reachable: bool,
-    pub companies: Vec<String>,
+    pub companies: Vec<CompanyDetail>,
 }
 
 /// Blocking HTTP client for the ReconMint bridge device API.
@@ -292,6 +315,24 @@ impl BridgeApi {
         }
     }
 
+    /// Register this device's X25519 public key for encrypted job delivery.
+    pub fn register_public_key(&self, device_token: &str, public_key_b64: &str) -> Result<()> {
+        let url = self.endpoint("/api/bridge/device/public-key");
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "public_key_b64": public_key_b64 }))
+            .send()
+            .map_err(|err| network_error(err, "public key register"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(ApiError::new(Some(status.as_u16()), truncate_body(&body)).into());
+        }
+        Ok(())
+    }
+
     /// Report the TallyPrime push result for a claimed job.
     pub fn submit_result(
         &self,
@@ -397,6 +438,19 @@ mod tests {
         assert_eq!(job.company, "");
         assert_eq!(job.filename, "");
         assert_eq!(job.download_id, "");
+        assert_eq!(job.encrypted_package, None);
+    }
+
+    #[test]
+    fn job_deserializes_encrypted_package() {
+        let job: Job = serde_json::from_str(
+            r#"{"job_id":"j1","package_b64":"","encrypted_package":{"ephemeral_public_b64":"AA==","nonce_b64":"BB==","ciphertext_b64":"CC=="}}"#,
+        )
+        .unwrap();
+        let encrypted = job.encrypted_package.expect("encrypted package");
+        assert_eq!(encrypted.ephemeral_public_b64, "AA==");
+        assert_eq!(encrypted.nonce_b64, "BB==");
+        assert_eq!(encrypted.ciphertext_b64, "CC==");
     }
 
     #[test]

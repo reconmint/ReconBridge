@@ -1206,7 +1206,7 @@ mod panel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "v{} · DPDP-aware: Tally data stays on this PC — only push results (counts & errors) are sent to ReconMint.",
+                                    "v{} · DPDP-aware: ledger data stays on this PC — only company name/GSTIN (for convert prefill) and push results go to ReconMint.",
                                     self.info.app_version
                                 ))
                                 .size(11.0)

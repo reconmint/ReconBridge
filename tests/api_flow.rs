@@ -3,7 +3,7 @@ mod common;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use common::{build_test_zip, MockResponse, MockServer};
-use reconmint_bridge::api::{BridgeApi, HeartbeatPayload, Job};
+use reconmint_bridge::api::{BridgeApi, CompanyDetail, HeartbeatPayload, Job};
 use reconmint_bridge::job::process_job_package;
 use reconmint_bridge::pairing::poll_pairing;
 use reconmint_bridge::result::{LineError, PhaseResult, PushResult, Totals};
@@ -337,7 +337,16 @@ fn heartbeat_posts_device_status_payload() {
         app_version: APP_VERSION.to_string(),
         tally_url: "http://127.0.0.1:9000".to_string(),
         tally_reachable: true,
-        companies: vec!["Acme Co".to_string(), "Beta Traders".to_string()],
+        companies: vec![
+            CompanyDetail {
+                name: "Acme Co".into(),
+                gstin: "27AABCU9603R1ZM".into(),
+            },
+            CompanyDetail {
+                name: "Beta Traders".into(),
+                gstin: String::new(),
+            },
+        ],
     };
     api.heartbeat("rmb_hb", &payload).unwrap();
 
@@ -350,7 +359,10 @@ fn heartbeat_posts_device_status_payload() {
             "app_version": APP_VERSION,
             "tally_url": "http://127.0.0.1:9000",
             "tally_reachable": true,
-            "companies": ["Acme Co", "Beta Traders"]
+            "companies": [
+                {"name": "Acme Co", "gstin": "27AABCU9603R1ZM"},
+                {"name": "Beta Traders", "gstin": ""}
+            ]
         })
     );
 }
@@ -374,9 +386,10 @@ fn process_job_package_decodes_base64_and_pushes_to_tally() {
         company: "Acme Co".to_string(),
         filename: "acme.zip".to_string(),
         package_b64: BASE64_STANDARD.encode(sample_package_zip()),
+        encrypted_package: None,
     };
 
-    let result = process_job_package(&tally, &job);
+    let result = process_job_package(&tally, &job, None);
     assert!(result.ok, "{}", result.error);
     assert_eq!(result.url, tally_server.url);
     assert_eq!(result.company, "Acme Co");
@@ -406,8 +419,9 @@ fn process_job_package_invalid_inputs_never_call_tally() {
         company: "Acme Co".to_string(),
         filename: "bad.zip".to_string(),
         package_b64: "!!!not-base64!!!".to_string(),
+        encrypted_package: None,
     };
-    let result = process_job_package(&tally, &bad_base64);
+    let result = process_job_package(&tally, &bad_base64, None);
     assert!(!result.ok);
     assert!(result.error.contains("base64"), "{}", result.error);
     assert!(!result.line_errors.is_empty());
@@ -420,8 +434,9 @@ fn process_job_package_invalid_inputs_never_call_tally() {
         company: String::new(),
         filename: "bad.zip".to_string(),
         package_b64: BASE64_STANDARD.encode(b"not a zip at all"),
+        encrypted_package: None,
     };
-    let result = process_job_package(&tally, &bad_zip);
+    let result = process_job_package(&tally, &bad_zip, None);
     assert!(!result.ok);
     assert!(
         result.error.to_lowercase().contains("zip"),
@@ -502,7 +517,7 @@ fn end_to_end_pair_claim_push_report_flow() {
     assert_eq!(job.job_id, "job-e2e");
 
     // 3. Push to local TallyPrime.
-    let result = process_job_package(&tally, &job);
+    let result = process_job_package(&tally, &job, None);
     assert!(result.ok, "{}", result.error);
 
     // 4. Report result + heartbeat.
@@ -513,7 +528,10 @@ fn end_to_end_pair_claim_push_report_flow() {
             app_version: APP_VERSION.to_string(),
             tally_url: tally.url().to_string(),
             tally_reachable: true,
-            companies: vec!["Acme Co".to_string()],
+            companies: vec![CompanyDetail {
+                name: "Acme Co".into(),
+                gstin: String::new(),
+            }],
         },
     )
     .unwrap();

@@ -14,12 +14,21 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
+/// One loaded TallyPrime company and its GSTIN when Tally reports one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompanyInfo {
+    pub name: String,
+    pub gstin: String,
+}
+
 /// Result of pinging the local TallyPrime HTTP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TallyStatus {
     pub reachable: bool,
     pub url: String,
     pub companies: Vec<String>,
+    /// Company names + GSTINs (GSTIN empty when Tally does not report one).
+    pub company_details: Vec<CompanyInfo>,
     /// Currently active (open) company: Tally lists it first.
     pub active_company: String,
     pub error: String,
@@ -113,7 +122,7 @@ pub fn build_company_list_xml() -> String {
         <TDLMESSAGE>
           <COLLECTION NAME="List of Companies">
             <TYPE>Company</TYPE>
-            <FETCH>NAME</FETCH>
+            <FETCH>NAME, GSTINNUMBER, TAXREGISTRATIONNUMBER, GSTIN</FETCH>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -208,6 +217,114 @@ pub fn parse_company_list_xml(xml: &str) -> Result<Vec<String>> {
         bail!("Invalid XML from TallyPrime: response contains no XML elements.");
     }
     Ok(companies)
+}
+
+const GSTIN_TAGS: [&str; 3] = ["GSTINNUMBER", "TAXREGISTRATIONNUMBER", "GSTIN"];
+
+/// Extract loaded companies with GSTINs from a TallyPrime Export response.
+/// GSTIN element names vary across TallyPrime versions (and are empty when
+/// the company has no GST registration), so any candidate tag is accepted.
+pub fn parse_company_infos_xml(xml: &str) -> Result<Vec<CompanyInfo>> {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut reader = Reader::from_str(trimmed);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut infos: Vec<CompanyInfo> = Vec::new();
+    let mut saw_element = false;
+
+    let mut upsert = |infos: &mut Vec<CompanyInfo>, info: CompanyInfo| {
+        if info.name.trim().is_empty() {
+            return;
+        }
+        if let Some(existing) = infos.iter_mut().find(|c| c.name == info.name) {
+            if existing.gstin.is_empty() && !info.gstin.is_empty() {
+                existing.gstin = info.gstin;
+            }
+        } else {
+            infos.push(info);
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                saw_element = true;
+                let name = name_upper(&event);
+                if name == "COMPANY" {
+                    let mut info = CompanyInfo::default();
+                    for attr in event.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"NAME") {
+                            info.name = attr_value(&attr).trim().to_string();
+                        }
+                    }
+                    upsert(&mut infos, info);
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(event)) => {
+                saw_element = true;
+                let name = name_upper(&event);
+                if name == "COMPANY" {
+                    let mut info = CompanyInfo::default();
+                    for attr in event.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"NAME") {
+                            info.name = attr_value(&attr).trim().to_string();
+                        }
+                    }
+                    upsert(&mut infos, info);
+                }
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(event)) => {
+                let text = event.unescape().unwrap_or_default().trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let top = stack.last().map(String::as_str).unwrap_or("");
+                let parent = if stack.len() >= 2 {
+                    stack[stack.len() - 2].as_str()
+                } else {
+                    ""
+                };
+                if parent == "COMPANY" && top == "NAME" {
+                    if let Some(last) = infos.last_mut() {
+                        if last.name.is_empty() {
+                            last.name = text;
+                        }
+                    }
+                } else if parent == "COMPANY" && GSTIN_TAGS.contains(&top) {
+                    if let Some(last) = infos.last_mut() {
+                        if last.gstin.is_empty() {
+                            last.gstin = text.to_uppercase();
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("Invalid XML from TallyPrime: {err}"),
+            _ => {}
+        }
+    }
+    if !saw_element {
+        bail!("Invalid XML from TallyPrime: response contains no XML elements.");
+    }
+    infos.retain(|c| !c.name.trim().is_empty());
+    infos.dedup_by(|a, b| {
+        if a.name == b.name {
+            if a.gstin.is_empty() {
+                a.gstin = b.gstin.clone();
+            }
+            true
+        } else {
+            false
+        }
+    });
+    Ok(infos)
 }
 
 fn is_line_error_tag(tag: &str) -> bool {
@@ -434,18 +551,24 @@ impl TallyClient {
     /// Ping TallyPrime and list loaded companies. Never returns an error; check `reachable`.
     pub fn ping(&self) -> TallyStatus {
         match self.post_xml(&build_company_list_xml(), Some(PING_TIMEOUT)) {
-            Ok(body) => match parse_company_list_xml(&body) {
-                Ok(companies) => TallyStatus {
-                    reachable: true,
-                    url: self.url.clone(),
-                    active_company: companies.first().cloned().unwrap_or_default(),
-                    companies,
-                    error: String::new(),
-                },
+            Ok(body) => match parse_company_infos_xml(&body) {
+                Ok(infos) => {
+                    let companies: Vec<String> =
+                        infos.iter().map(|c| c.name.clone()).collect();
+                    TallyStatus {
+                        reachable: true,
+                        url: self.url.clone(),
+                        active_company: companies.first().cloned().unwrap_or_default(),
+                        companies,
+                        company_details: infos,
+                        error: String::new(),
+                    }
+                }
                 Err(err) => TallyStatus {
                     reachable: false,
                     url: self.url.clone(),
                     companies: Vec::new(),
+                    company_details: Vec::new(),
                     active_company: String::new(),
                     error: format!("Unexpected response from TallyPrime: {err}"),
                 },
@@ -454,6 +577,7 @@ impl TallyClient {
                 reachable: false,
                 url: self.url.clone(),
                 companies: Vec::new(),
+                company_details: Vec::new(),
                 active_company: String::new(),
                 error: err.to_string(),
             },
@@ -681,6 +805,38 @@ mod tests {
                 "Gamma".to_string(),
                 "Delta".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn parses_company_infos_with_gstin_variants() {
+        let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION NAME="List of Companies">
+            <COMPANY NAME="Beta Traders"><NAME>Beta Traders</NAME><GSTINNUMBER>27aabcu9603r1zm</GSTINNUMBER></COMPANY>
+            <COMPANY NAME="Alpha &amp; Co"><NAME>Alpha &amp; Co</NAME><TAXREGISTRATIONNUMBER>29ABCDE1234F1Z5</TAXREGISTRATIONNUMBER></COMPANY>
+            <COMPANY NAME="No GST Co"><NAME>No GST Co</NAME></COMPANY>
+        </COLLECTION></DATA></BODY></ENVELOPE>"#;
+        let infos = parse_company_infos_xml(xml).unwrap();
+        assert_eq!(
+            infos,
+            vec![
+                CompanyInfo {
+                    name: "Beta Traders".into(),
+                    gstin: "27AABCU9603R1ZM".into()
+                },
+                CompanyInfo {
+                    name: "Alpha & Co".into(),
+                    gstin: "29ABCDE1234F1Z5".into()
+                },
+                CompanyInfo {
+                    name: "No GST Co".into(),
+                    gstin: String::new()
+                },
+            ]
+        );
+        // Names-only view stays compatible with the legacy parser.
+        assert_eq!(
+            parse_company_list_xml(xml).unwrap(),
+            vec!["Beta Traders", "Alpha & Co", "No GST Co"]
         );
     }
 

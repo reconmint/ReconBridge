@@ -413,9 +413,16 @@ fn send_heartbeat(api: &BridgeApi, tally_url: &str, cfg: &Config, status: &Tally
         app_version: APP_VERSION.to_string(),
         tally_url: tally_url.to_string(),
         tally_reachable: status.reachable,
-        // Privacy (DPDP): company names never leave this PC. The backend
-        // ignores this field; counts shown in the panel stay local.
-        companies: Vec::new(),
+        // Company names + GSTINs sync so the convert page can offer them as
+        // prefill dropdowns. Ledger/voucher data never leaves this PC.
+        companies: status
+            .company_details
+            .iter()
+            .map(|c| reconmint_bridge::api::CompanyDetail {
+                name: c.name.clone(),
+                gstin: c.gstin.clone(),
+            })
+            .collect(),
     };
     // Best effort: heartbeat failures are ignored so job polling continues.
     let _ = api.heartbeat(&cfg.device_token, &payload);
