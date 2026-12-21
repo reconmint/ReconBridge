@@ -1226,13 +1226,13 @@ mod panel {
             // Preset height per state (calibrated from captures), capped
             // by the tray monitor's work area. No scrolling anywhere.
             let desired_h_raw: f32 = match &status {
-                TrayStatus::Connected { .. } => 640.0,
-                TrayStatus::Unknown => 690.0,
+                TrayStatus::Connected { .. } => 500.0,
+                TrayStatus::Unknown => 540.0,
                 TrayStatus::Disconnected => {
                     if self.show_steps {
-                        960.0
+                        740.0
                     } else {
-                        800.0
+                        580.0
                     }
                 }
             };
