@@ -378,7 +378,9 @@ fn send_heartbeat(
         app_version: APP_VERSION.to_string(),
         tally_url: tally.url().to_string(),
         tally_reachable: status.reachable,
-        companies: status.companies,
+        // Privacy (DPDP): company names never leave this PC. The backend
+        // ignores this field; counts shown in the panel stay local.
+        companies: Vec::new(),
     };
     // Best effort: heartbeat failures are ignored so job polling continues.
     let _ = api.heartbeat(&cfg.device_token, &payload);

@@ -290,6 +290,8 @@ mod panel {
         tray: Option<TrayIcon>,
         last_status: TrayStatus,
         show_steps: bool,
+        last_h: f32,
+        needs_reposition: bool,
         refresh_started: Option<std::time::Instant>,
     }
 
@@ -617,16 +619,12 @@ mod panel {
             })
             .collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.2, fg)));
-        // Arrowhead at arc end.
+        // Arrowhead at arc end: two wings swept back from the tangent.
         let end_a = start + 4.4;
         let end = c + Vec2::new(end_a.cos() * 9.0, end_a.sin() * 9.0);
-        for da in [-2.5f32, -3.8f32] {
+        for da in [std::f32::consts::PI - 0.65, std::f32::consts::PI + 0.65] {
             let aa = end_a + da;
-            let p2 = end
-                + Vec2::new(
-                    aa.cos() * 6.0 - end_a.cos() * 2.0,
-                    aa.sin() * 6.0 - end_a.sin() * 2.0,
-                );
+            let p2 = end + Vec2::new(aa.cos() * 6.5, aa.sin() * 6.5);
             painter.line_segment([end, p2], Stroke::new(2.2, fg));
         }
         resp
@@ -969,6 +967,29 @@ mod panel {
                 },
             ));
             self.apply_status_to_tray(&status);
+            // Dynamic height per state: no wasted space, no scrolling.
+            let desired_h = match &status {
+                TrayStatus::Connected { .. } => 620.0,
+                TrayStatus::Unknown => 650.0,
+                TrayStatus::Disconnected => 800.0,
+            };
+            if (desired_h - self.last_h).abs() > 1.0 {
+                self.last_h = desired_h;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                    PANEL_W,
+                    desired_h,
+                )));
+                self.needs_reposition = true;
+            }
+            if self.needs_reposition
+                && self
+                    .control
+                    .shown
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.control.show();
+                self.needs_reposition = false;
+            }
 
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1319,14 +1340,45 @@ mod panel {
                     }
                     ui.add_space(10.0);
                     ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "v{} · Files are processed on this PC; only push results (counts & errors) are sent to ReconMint.",
-                            self.info.app_version
-                        ))
-                        .size(11.0)
-                        .color(MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        // Mini shield-check (DPDP trust mark).
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(14.0, 16.0),
+                            egui::Sense::hover(),
+                        );
+                        let p = ui.painter();
+                        let c = rect.center();
+                        p.add(egui::Shape::line(
+                            vec![
+                                c + Vec2::new(-6.0, -6.0),
+                                c + Vec2::new(6.0, -6.0),
+                                c + Vec2::new(6.0, 1.0),
+                                c + Vec2::new(0.0, 7.0),
+                                c + Vec2::new(-6.0, 1.0),
+                                c + Vec2::new(-6.0, -6.0),
+                            ],
+                            Stroke::new(1.6, BRAND),
+                        ));
+                        p.line_segment(
+                            [c + Vec2::new(-3.0, 0.0), c + Vec2::new(-1.0, 2.5)],
+                            Stroke::new(1.6, BRAND),
+                        );
+                        p.line_segment(
+                            [c + Vec2::new(-1.0, 2.5), c + Vec2::new(3.5, -2.5)],
+                            Stroke::new(1.6, BRAND),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "v{} · DPDP-aware: Tally data stays on this PC — only push results (counts & errors) are sent to ReconMint.",
+                                    self.info.app_version
+                                ))
+                                .size(11.0)
+                                .color(MUTED),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
         }
     }
@@ -1392,9 +1444,26 @@ mod panel {
             tray: Some(tray),
             last_status: initial,
             show_steps: true,
+            last_h: PANEL_H,
+            needs_reposition: false,
             refresh_started: None,
         };
 
+        let (init_x, init_y) = {
+            let work = work_area_at(0, 0);
+            #[allow(non_snake_case)]
+            mod dpi_ffi {
+                extern "system" {
+                    pub fn GetDpiForSystem() -> u32;
+                }
+            }
+            let scale = (unsafe { dpi_ffi::GetDpiForSystem() } as f64) / 96.0;
+            let scale = if scale > 0.0 { scale } else { 1.0 };
+            (
+                (work.2 as f64 / scale - PANEL_W as f64 - 14.0) as f32,
+                (work.3 as f64 / scale - PANEL_H as f64 - 14.0) as f32,
+            )
+        };
         let options = eframe::NativeOptions {
             viewport: ViewportBuilder::default()
                 .with_inner_size([PANEL_W, PANEL_H])
@@ -1402,6 +1471,7 @@ mod panel {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                .with_position(egui::Pos2::new(init_x, init_y))
                 // Always egui-visible; the tray thread owns real visibility
                 // via Win32 (hidden windows stop egui frame pumping).
                 .with_visible(true),
