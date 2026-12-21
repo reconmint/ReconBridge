@@ -328,7 +328,7 @@ mod panel {
 
     /// Logical window size of the flyout (must match NativeOptions below).
     const PANEL_W: f32 = 380.0;
-    const PANEL_H: f32 = 740.0;
+    const PANEL_H: f32 = 660.0;
 
     // --- Win32 window control (visibility owned by the tray thread) ---
     #[allow(non_snake_case)]
@@ -439,21 +439,20 @@ mod panel {
             let win_w = wr.right - wr.left;
             let win_h = wr.bottom - wr.top;
             let tray_rect = *self.tray_rect.lock().unwrap();
-            let (mut x, mut y) = match tray_rect {
-                // Anchor: right edge at tray icon right edge, bottom above icon.
-                Some((_, ty, tr, _)) => (tr - win_w, ty - win_h - 8),
-                // No tray rect known yet: default bottom-right of primary
-                // monitor work area (near the notification area).
-                None => {
-                    let work = work_area_at(0, 0);
-                    (work.2 - win_w - 14, work.3 - win_h - 14)
-                }
-            };
             let (cx, cy) = match tray_rect {
                 Some((l, t, r, b)) => ((l + r) / 2, (t + b) / 2),
-                None => (x, y),
+                None => (0, 0),
             };
             let work = work_area_at(cx, cy);
+            // Always 10 physical px from the right edge of that monitor's
+            // work area; bottom just above the tray icon when known,
+            // otherwise 10px above the work-area bottom. The initial
+            // position uses the same anchor, so first show == click show.
+            let mut x = work.2 - win_w - 10;
+            let mut y = match tray_rect {
+                Some((_, ty, _, _)) => ty - win_h - 8,
+                None => work.3 - win_h - 10,
+            };
             x = x.clamp(work.0, (work.2 - win_w).max(work.0));
             y = y.clamp(work.1, (work.3 - win_h).max(work.1));
             unsafe {
@@ -799,10 +798,13 @@ mod panel {
         kind: GaugeKind,
     ) {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 150.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 160.0), egui::Sense::hover());
         let painter = ui.painter();
-        let center = egui::Pos2::new(rect.center().x, rect.bottom() - 20.0);
-        let radius = (width / 2.0 - 16.0).min(68.0).max(40.0);
+        // Arc baseline sits 104px from the top of the allocation; word sits
+        // inside the arc just above the baseline, subtext just below it
+        // (matching the reference: endpoint dots level with the word).
+        let center = egui::Pos2::new(rect.center().x, rect.top() + 104.0);
+        let radius = (width / 2.0 - 14.0).min(64.0).max(40.0);
         let pt = |t: f32| {
             let a = std::f32::consts::PI + t * std::f32::consts::PI;
             center + Vec2::new(a.cos() * radius, a.sin() * radius)
@@ -876,8 +878,9 @@ mod panel {
             }
         }
         let word_y = match kind {
-            GaugeKind::Connected => -10.0,
-            _ => -12.0,
+            GaugeKind::Connected => -18.0,
+            GaugeKind::Connecting => -20.0,
+            GaugeKind::Disconnected => -16.0,
         };
         painter.text(
             center + Vec2::new(0.0, word_y),
@@ -887,7 +890,7 @@ mod panel {
             INK,
         );
         painter.text(
-            center + Vec2::new(0.0, word_y + 21.0),
+            center + Vec2::new(0.0, word_y + 32.0),
             egui::Align2::CENTER_CENTER,
             sub,
             egui::FontId::proportional(11.5),
@@ -969,9 +972,9 @@ mod panel {
             self.apply_status_to_tray(&status);
             // Dynamic height per state: no wasted space, no scrolling.
             let desired_h = match &status {
-                TrayStatus::Connected { .. } => 620.0,
-                TrayStatus::Unknown => 650.0,
-                TrayStatus::Disconnected => 800.0,
+                TrayStatus::Connected { .. } => 660.0,
+                TrayStatus::Unknown => 690.0,
+                TrayStatus::Disconnected => 840.0,
             };
             if (desired_h - self.last_h).abs() > 1.0 {
                 self.last_h = desired_h;
@@ -1460,8 +1463,8 @@ mod panel {
             let scale = (unsafe { dpi_ffi::GetDpiForSystem() } as f64) / 96.0;
             let scale = if scale > 0.0 { scale } else { 1.0 };
             (
-                (work.2 as f64 / scale - PANEL_W as f64 - 14.0) as f32,
-                (work.3 as f64 / scale - PANEL_H as f64 - 14.0) as f32,
+                (work.2 as f64 / scale - PANEL_W as f64 - 10.0 / scale) as f32,
+                (work.3 as f64 / scale - PANEL_H as f64 - 10.0 / scale) as f32,
             )
         };
         let options = eframe::NativeOptions {
