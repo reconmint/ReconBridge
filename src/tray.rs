@@ -291,7 +291,6 @@ mod panel {
         last_status: TrayStatus,
         show_steps: bool,
         last_h: f32,
-        needs_reposition: bool,
         refresh_started: Option<std::time::Instant>,
     }
 
@@ -372,6 +371,7 @@ mod panel {
             pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
             pub fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
             pub fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MONITORINFOEXW) -> i32;
+            pub fn GetCursorPos(lp_point: *mut POINT) -> i32;
         }
         pub const SW_HIDE: i32 = 0;
         pub const SW_SHOW: i32 = 5;
@@ -441,17 +441,20 @@ mod panel {
             let tray_rect = *self.tray_rect.lock().unwrap();
             let (cx, cy) = match tray_rect {
                 Some((l, t, r, b)) => ((l + r) / 2, (t + b) / 2),
-                None => (0, 0),
+                // No tray rect yet: use the cursor's monitor (the tray is
+                // typically where the cursor just was).
+                None => cursor_pos(),
             };
             let work = work_area_at(cx, cy);
             // Always 10 physical px from the right edge of that monitor's
-            // work area; bottom just above the tray icon when known,
-            // otherwise 10px above the work-area bottom. The initial
-            // position uses the same anchor, so first show == click show.
+            // work area, and 30px above the tray icon's top edge. The
+            // initial position uses the same anchor (icon sits in the
+            // taskbar, ~36px above the work-area bottom), so first show
+            // == click show.
             let mut x = work.2 - win_w - 10;
             let mut y = match tray_rect {
-                Some((_, ty, _, _)) => ty - win_h - 8,
-                None => work.3 - win_h - 10,
+                Some((_, ty, _, _)) => ty - win_h - 30,
+                None => work.3 - win_h - 66,
             };
             x = x.clamp(work.0, (work.2 - win_w).max(work.0));
             y = y.clamp(work.1, (work.3 - win_h).max(work.1));
@@ -480,6 +483,14 @@ mod panel {
                 self.show();
             }
         }
+    }
+
+    fn cursor_pos() -> (i32, i32) {
+        let mut pt = win::POINT { x: 0, y: 0 };
+        unsafe {
+            win::GetCursorPos(&mut pt);
+        }
+        (pt.x, pt.y)
     }
 
     fn work_area_at(x: i32, y: i32) -> (i32, i32, i32, i32) {
@@ -803,13 +814,13 @@ mod panel {
         kind: GaugeKind,
     ) {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 160.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 132.0), egui::Sense::hover());
         let painter = ui.painter();
-        // Arc baseline sits 104px from the top of the allocation; word sits
+        // Arc baseline sits 86px from the top of the allocation; word sits
         // inside the arc just above the baseline, subtext just below it
         // (matching the reference: endpoint dots level with the word).
-        let center = egui::Pos2::new(rect.center().x, rect.top() + 104.0);
-        let radius = (width / 2.0 - 14.0).min(64.0).max(40.0);
+        let center = egui::Pos2::new(rect.center().x, rect.top() + 86.0);
+        let radius = (width / 2.0 - 14.0).min(56.0).max(36.0);
         let pt = |t: f32| {
             let a = std::f32::consts::PI + t * std::f32::consts::PI;
             center + Vec2::new(a.cos() * radius, a.sin() * radius)
@@ -887,11 +898,16 @@ mod panel {
             GaugeKind::Connecting => -20.0,
             GaugeKind::Disconnected => -16.0,
         };
+        let word_size = match kind {
+            GaugeKind::Connected => 20.0,
+            GaugeKind::Connecting => 19.0,
+            GaugeKind::Disconnected => 17.0,
+        };
         painter.text(
             center + Vec2::new(0.0, word_y),
             egui::Align2::CENTER_CENTER,
             word,
-            egui::FontId::proportional(21.0),
+            egui::FontId::proportional(word_size),
             INK,
         );
         painter.text(
@@ -975,30 +991,6 @@ mod panel {
                 },
             ));
             self.apply_status_to_tray(&status);
-            // Dynamic height per state: no wasted space, no scrolling.
-            let desired_h = match &status {
-                TrayStatus::Connected { .. } => 710.0,
-                TrayStatus::Unknown => 760.0,
-                TrayStatus::Disconnected => 890.0,
-            };
-            if (desired_h - self.last_h).abs() > 1.0 {
-                self.last_h = desired_h;
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                    PANEL_W,
-                    desired_h,
-                )));
-                self.needs_reposition = true;
-            }
-            if self.needs_reposition
-                && self
-                    .control
-                    .shown
-                    .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                self.control.show();
-                self.needs_reposition = false;
-            }
-
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.control.hide();
@@ -1011,6 +1003,7 @@ mod panel {
                 _ => (Vec::new(), false),
             };
 
+            let mut measured_h: f32 = 0.0;
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -1271,12 +1264,12 @@ mod panel {
                         egui::Frame::new()
                             .fill(MARIGOLD_LIGHT)
                             .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(16, 12))
+                            .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Enable port 9000:").size(12.5).strong().color(INK));
                                 ui.add_space(3.0);
                                 for (i, step) in steps.iter().enumerate() {
-                                    ui.label(RichText::new(format!("{}. {}", i + 1, step)).size(12.0).color(INK));
+                                    ui.label(RichText::new(format!("{}. {}", i + 1, step)).size(11.5).color(INK));
                                 }
                             });
                         ui.add_space(10.0);
@@ -1390,7 +1383,38 @@ mod panel {
                             .wrap(),
                         );
                     });
+                    measured_h = ui.min_rect().height();
                 });
+            // Auto-size to measured content (capped by work area): no
+            // wasted space at the bottom, no scrolling, no clipping.
+            if measured_h > 0.0 {
+                let (cx, cy) = self
+                    .control
+                    .tray_rect
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
+                    .unwrap_or((0, 0));
+                let work = work_area_at(cx, cy);
+                let scale = ctx.pixels_per_point();
+                let max_h = ((work.3 - work.1) as f32 / scale) - 16.0;
+                let desired_h = (measured_h + 30.0).min(max_h).max(480.0);
+                if (desired_h - self.last_h).abs() > 2.0 {
+                    self.last_h = desired_h;
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                        PANEL_W,
+                        desired_h,
+                    )));
+                    if self
+                        .control
+                        .shown
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.control.show();
+                    }
+                }
+            }
         }
     }
 
@@ -1454,14 +1478,14 @@ mod panel {
             control,
             tray: Some(tray),
             last_status: initial,
-            show_steps: true,
+            show_steps: false,
             last_h: PANEL_H,
-            needs_reposition: false,
             refresh_started: None,
         };
 
         let (init_x, init_y) = {
-            let work = work_area_at(0, 0);
+            let (cur_x, cur_y) = cursor_pos();
+            let work = work_area_at(cur_x, cur_y);
             #[allow(non_snake_case)]
             mod dpi_ffi {
                 extern "system" {
@@ -1503,6 +1527,7 @@ mod panel {
                     ));
                 }
                 let mut style = (*cc.egui_ctx.style()).clone();
+                style.spacing.item_spacing = Vec2::new(8.0, 4.0);
                 style.visuals.panel_fill = PAPER;
                 style.visuals.window_fill = PAPER_LIGHT;
                 style.visuals.hyperlink_color = BRAND;
