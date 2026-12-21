@@ -118,9 +118,34 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
     if !tally.ping().reachable {
         print_enable_port_steps(install.as_ref());
     }
-    println!("Keep this window open. Press Ctrl+C to stop.");
     println!("Waiting for Tally pushes from ReconMint...");
-    run_loop(&api, &tally, &cfg)
+    if cli.show_console {
+        println!("Keep this window open. Press Ctrl+C to stop.");
+        return run_loop(&api, &tally, &cfg);
+    }
+    // Tray mode: job loop on a worker thread, tray icon on this thread.
+    // The console hides; double-click the tray icon (or Status in its menu)
+    // brings it back. Any tray failure falls back to the blocking loop.
+    reconmint_bridge::tray::set_console_visible(false);
+    let api_thread = api.clone();
+    let tally_thread = tally.clone();
+    let cfg_thread = cfg.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = run_loop(&api_thread, &tally_thread, &cfg_thread) {
+            eprintln!("ReconBridge run loop stopped: {err:#}");
+        }
+    });
+    let tally_for_status = tally.clone();
+    match reconmint_bridge::tray::run_tray(api.base_url().to_string(), move || {
+        print_status_summary(&tally_for_status);
+    }) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            reconmint_bridge::tray::set_console_visible(true);
+            eprintln!("System tray unavailable ({err:#}); running in console mode. Use --show-console to skip the tray.");
+            run_loop(&api, &tally, &cfg)
+        }
+    }
 }
 
 fn perform_pairing(api: &BridgeApi, cfg: &mut Config, path: &Path, no_open: bool) -> Result<()> {
@@ -216,6 +241,32 @@ fn cmd_status(cli: Cli, path: PathBuf, cfg: Config) -> Result<()> {
     Ok(())
 }
 
+fn print_status_summary(tally: &TallyClient) {
+    let install = detect_tally_install();
+    println!("TallyPrime install : {}", describe_install(install.as_ref()));
+    println!(
+        "TallyPrime process : {}",
+        if tally_process_running() {
+            "running"
+        } else {
+            "not running"
+        }
+    );
+    let status = tally.ping();
+    if status.reachable {
+        println!("TallyPrime  : reachable");
+        if status.companies.is_empty() {
+            println!("Companies   : none reported (open a company in TallyPrime)");
+        } else {
+            println!("Companies   : {}", status.companies.join(", "));
+        }
+    } else {
+        println!("TallyPrime  : unreachable");
+        println!("Details     : {}", status.error);
+        print_enable_port_steps(install.as_ref());
+    }
+}
+
 fn print_enable_port_steps(install: Option<&reconmint_bridge::tally_detect::TallyInstall>) {
     println!("How to enable TallyPrime's HTTP server on port 9000:");
     for (i, step) in enable_port_9000_steps(install).iter().enumerate() {
@@ -306,6 +357,7 @@ fn send_heartbeat(
         _ => {}
     }
     *last_reachable = Some(status.reachable);
+    reconmint_bridge::tray::set_status(status.reachable, status.companies.len());
 
     let payload = HeartbeatPayload {
         app_version: APP_VERSION.to_string(),
@@ -447,6 +499,7 @@ mod tests {
             tally_url: None,
             config: None,
             no_open: false,
+            show_console: false,
         }
     }
 
