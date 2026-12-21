@@ -2580,6 +2580,7 @@ dependencies = [
  "chrono",
  "clap",
  "eframe",
+ "image",
  "quick-xml 0.37.5",
  "reqwest",
  "serde",

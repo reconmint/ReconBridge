@@ -151,7 +151,12 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
         device_name: cfg.device_name.clone(),
         api_base: api.base_url().to_string(),
         tally_url: tally.url().to_string(),
-        install_label: describe_install(install.as_ref()),
+        // Panel shows a short label only (no filesystem paths / long strings).
+        install_label: match &install {
+            Some(i) if !i.version.is_empty() => format!("Installed · {}", i.version),
+            Some(_) => "Installed".to_string(),
+            None => "Not detected on this PC".to_string(),
+        },
         installed: install.is_some(),
         running: tally_process_running(),
         app_version: APP_VERSION.to_string(),
