@@ -12,7 +12,6 @@
 //! plain blocking console loop.
 
 use anyhow::Result;
-use std::sync::Arc;
 
 /// Data shown in the tray panel (filled in by `cmd_run`).
 #[derive(Debug, Clone)]
@@ -225,7 +224,6 @@ pub fn set_console_visible(visible: bool) {
                 pub fn GetConsoleWindow() -> HWND;
                 pub fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> i32;
                 pub fn SetForegroundWindow(hwnd: HWND) -> i32;
-                pub fn FreeConsole() -> i32;
             }
             pub const SW_HIDE: i32 = 0;
             pub const SW_SHOW: i32 = 5;
@@ -277,10 +275,8 @@ mod panel {
     pub const PAPER_DEEP: Color32 = Color32::from_rgb(0xEF, 0xE9, 0xDC);
     pub const DANGER: Color32 = Color32::from_rgb(0xB4, 0x23, 0x18);
     pub const SUCCESS: Color32 = Color32::from_rgb(0x06, 0x76, 0x47);
-    pub const BRAND_MID: Color32 = Color32::from_rgb(0x0F, 0x8A, 0x72);
     pub const SLATE_BG: Color32 = Color32::from_rgb(0xEE, 0xF2, 0xF6);
     pub const SLATE_TEXT: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
-    pub const RED_ARC: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
 
     struct TrayApp {
         info: PanelInfo,
@@ -316,13 +312,6 @@ mod panel {
         Bad,
         Pending,
         Idle,
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum GaugeKind {
-        Connected,
-        Disconnected,
-        Connecting,
     }
 
     /// Logical window size of the flyout (must match NativeOptions below).
@@ -374,7 +363,6 @@ mod panel {
             pub fn GetCursorPos(lp_point: *mut POINT) -> i32;
         }
         pub const SW_HIDE: i32 = 0;
-        pub const SW_SHOW: i32 = 5;
         pub const HWND_TOPMOST: HWND = -1_isize as *mut c_void;
         pub const SWP_NOSIZE: u32 = 0x0001;
         pub const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -793,161 +781,6 @@ mod panel {
         }
     }
 
-    fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-        let t = t.clamp(0.0, 1.0);
-        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
-    }
-
-    /// Semicircle gauge (Samsung-style) with the big status word centred.
-    /// Connected: full gradient arc with hollow endpoint dots.
-    /// Connecting: partial gradient arc, trail dots + knob at the head,
-    /// small rotating spinner above the word.
-    /// Disconnected: full red arc with a warning triangle above the word.
-    fn gauge(
-        ui: &mut egui::Ui,
-        fraction: f32,
-        c1: Color32,
-        c2: Color32,
-        word: &str,
-        sub: &str,
-        kind: GaugeKind,
-    ) {
-        let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 132.0), egui::Sense::hover());
-        let painter = ui.painter();
-        // Arc baseline sits 86px from the top of the allocation; word sits
-        // inside the arc just above the baseline, subtext just below it
-        // (matching the reference: endpoint dots level with the word).
-        let center = egui::Pos2::new(rect.center().x, rect.top() + 86.0);
-        let radius = (width / 2.0 - 14.0).min(56.0).max(36.0);
-        let pt = |t: f32| {
-            let a = std::f32::consts::PI + t * std::f32::consts::PI;
-            center + Vec2::new(a.cos() * radius, a.sin() * radius)
-        };
-        let track: Vec<egui::Pos2> = (0..=48).map(|i| pt(i as f32 / 48.0)).collect();
-        painter.add(egui::Shape::line(track, Stroke::new(11.0, LINE)));
-        let segs = 72;
-        for i in 0..segs {
-            let t0 = i as f32 / segs as f32;
-            if t0 >= fraction {
-                break;
-            }
-            let t1 = ((i + 1) as f32 / segs as f32).min(fraction);
-            painter.line_segment([pt(t0), pt(t1)], Stroke::new(11.0, lerp_color(c1, c2, t0)));
-        }
-        match kind {
-            GaugeKind::Connected => {
-                for end in [pt(0.0), pt(1.0)] {
-                    painter.circle_filled(end, 7.0, Color32::WHITE);
-                    painter.circle_stroke(end, 7.0, Stroke::new(2.5, SUCCESS));
-                }
-            }
-            GaugeKind::Connecting => {
-                // Trail dots behind the head + white knob with coloured ring.
-                for i in 1..=6u32 {
-                    let t = fraction - (i as f32) * 0.035;
-                    if t <= 0.0 {
-                        break;
-                    }
-                    let alpha = (200u8).saturating_sub((i as u8) * 28);
-                    let c = lerp_color(c1, c2, t);
-                    painter.circle_filled(
-                        pt(t),
-                        4.5 - (i as f32) * 0.4,
-                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
-                    );
-                }
-                let head = pt(fraction);
-                painter.circle_filled(head, 8.0, Color32::WHITE);
-                painter.circle_stroke(head, 8.0, Stroke::new(3.0, c2));
-                // Small rotating spinner above the word.
-                let sc = center + Vec2::new(0.0, -42.0);
-                let t = ui.ctx().input(|i| i.time);
-                let start = t * 4.5;
-                let pts: Vec<egui::Pos2> = (0..=12)
-                    .map(|i| {
-                        let a = start + (i as f64 / 12.0) * 4.2;
-                        sc + Vec2::new(a.cos() as f32 * 9.0, a.sin() as f32 * 9.0)
-                    })
-                    .collect();
-                painter.circle_stroke(sc, 9.0, Stroke::new(2.0, LINE));
-                painter.add(egui::Shape::line(pts, Stroke::new(2.5, BRAND_MID)));
-            }
-            GaugeKind::Disconnected => {
-                // Warning triangle above the word.
-                let tc = center + Vec2::new(0.0, -38.0);
-                let tri = [
-                    tc + Vec2::new(0.0, -11.0),
-                    tc + Vec2::new(10.0, 8.0),
-                    tc + Vec2::new(-10.0, 8.0),
-                    tc + Vec2::new(0.0, -11.0),
-                ];
-                painter.add(egui::Shape::line(tri.to_vec(), Stroke::new(2.5, RED_ARC)));
-                painter.text(
-                    tc + Vec2::new(0.0, 2.0),
-                    egui::Align2::CENTER_CENTER,
-                    "!",
-                    egui::FontId::proportional(13.0),
-                    RED_ARC,
-                );
-            }
-        }
-        let word_y = match kind {
-            GaugeKind::Connected => -16.0,
-            GaugeKind::Connecting => -18.0,
-            GaugeKind::Disconnected => -14.0,
-        };
-        // Fit the word inside the arc: shrink the font until its measured
-        // width fits the chord at the top of the glyphs (no overlap).
-        let mut word_size: f32 = match kind {
-            GaugeKind::Connected => 20.0,
-            GaugeKind::Connecting => 19.0,
-            GaugeKind::Disconnected => 18.0,
-        };
-        loop {
-            let top_dy = (word_y - word_size * 0.4).abs();
-            let half_chord = (radius * radius - top_dy * top_dy).max(100.0).sqrt();
-            let max_w = half_chord * 2.0 - 10.0;
-            let galley = painter.layout_no_wrap(
-                word.to_string(),
-                egui::FontId::proportional(word_size),
-                Color32::TRANSPARENT,
-            );
-            if galley.rect.width() <= max_w || word_size <= 11.0 {
-                break;
-            }
-            word_size -= 1.0;
-        }
-        painter.text(
-            center + Vec2::new(0.0, word_y),
-            egui::Align2::CENTER_CENTER,
-            word,
-            egui::FontId::proportional(word_size),
-            INK,
-        );
-        // Subtext: shrink to fit the allocation width.
-        let mut sub_size: f32 = 11.5;
-        loop {
-            let galley = painter.layout_no_wrap(
-                sub.to_string(),
-                egui::FontId::proportional(sub_size),
-                Color32::TRANSPARENT,
-            );
-            if galley.rect.width() <= width - 16.0 || sub_size <= 9.0 {
-                break;
-            }
-            sub_size -= 0.5;
-        }
-        painter.text(
-            center + Vec2::new(0.0, word_y + 32.0),
-            egui::Align2::CENTER_CENTER,
-            sub,
-            egui::FontId::proportional(sub_size),
-            MUTED,
-        );
-    }
-
     fn pill(ui: &mut egui::Ui, ok: Option<bool>, label: &str) {
         let (fill, fg) = match ok {
             Some(true) => (BRAND_LIGHT, BRAND_DARK),
@@ -1027,10 +860,7 @@ mod panel {
 
             // Company NAMES are deliberately not shown in the panel (privacy:
             // shoulder-surfing / screenshot sharing). Counts only.
-            let (names, connected) = match &status {
-                TrayStatus::Connected { names, .. } => (names.clone(), true),
-                _ => (Vec::new(), false),
-            };
+            let connected = matches!(status, TrayStatus::Connected { .. });
 
             let mut measured_h: f32 = 0.0;
             egui::CentralPanel::default()
@@ -1072,82 +902,7 @@ mod panel {
                     });
                     ui.add_space(12.0);
 
-                    // Gauge hero (Samsung-style arc) + glanceable status pills.
-                    let (frac, gc1, gc2, hero_word, hero_sub, kind) = match &status {
-                        TrayStatus::Connected { .. } => (
-                            1.0f32,
-                            BRAND,
-                            SUCCESS,
-                            "Connected".to_string(),
-                            if names.is_empty() {
-                                "Port 9000 is open — no company reported yet".to_string()
-                            } else {
-                                format!(
-                                    "Port 9000 is open · {} compan{} loaded",
-                                    names.len(),
-                                    if names.len() == 1 { "y" } else { "ies" }
-                                )
-                            },
-                            GaugeKind::Connected,
-                        ),
-                        TrayStatus::Disconnected => (
-                            1.0f32,
-                            RED_ARC,
-                            DANGER,
-                            "Disconnected".to_string(),
-                            if !self.info.installed {
-                                "TallyPrime not found · Port 9000 closed".to_string()
-                            } else if !self.info.running {
-                                "TallyPrime not running · Port 9000 closed".to_string()
-                            } else {
-                                "Port 9000 closed — enable the HTTP server".to_string()
-                            },
-                            GaugeKind::Disconnected,
-                        ),
-                        TrayStatus::Unknown => (
-                            0.62f32,
-                            BRAND_MID,
-                            MARIGOLD,
-                            "Connecting…".to_string(),
-                            "Verifying Port 9000 · checking TallyPrime…".to_string(),
-                            GaugeKind::Connecting,
-                        ),
-                    };
-                    egui::Frame::new()
-                        .fill(PAPER_LIGHT)
-                        .stroke(Stroke::new(1.0, LINE))
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .shadow(egui::Shadow {
-                            offset: [0, 3],
-                            blur: 12,
-                            spread: 0,
-                            color: Color32::from_black_alpha(18),
-                        })
-                        .show(ui, |ui| {
-                            gauge(ui, frac, gc1, gc2, &hero_word, &hero_sub, kind);
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                match &status {
-                                    TrayStatus::Connected { .. } => {
-                                        pill(ui, Some(true), "Found");
-                                        pill(ui, Some(true), "Running");
-                                        pill(ui, Some(true), "Port 9000 open");
-                                    }
-                                    TrayStatus::Disconnected => {
-                                        pill(ui, Some(self.info.installed), if self.info.installed { "Found" } else { "Not found" });
-                                        pill(ui, Some(self.info.running), if self.info.running { "Running" } else if self.info.installed { "Stopped" } else { "Not running" });
-                                        pill(ui, Some(false), "Port 9000 closed");
-                                    }
-                                    TrayStatus::Unknown => {
-                                        pill(ui, None, "Checking…");
-                                        pill(ui, None, "Verifying…");
-                                        pill(ui, None, "Scanning Port 9000");
-                                    }
-                                }
-                            });
-                        });
-                    ui.add_space(14.0);
+                    ui.add_space(6.0);
 
                     // Three-step checklist: found → running → port 9000 open.
                     egui::Frame::new()
