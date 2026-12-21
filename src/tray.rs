@@ -337,6 +337,11 @@ mod panel {
         fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
             self.visible = visible;
             self.shown_at = visible.then_some(std::time::Instant::now());
+            if visible {
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
             if visible && !self.positioned {
                 // Anchor bottom-right above the taskbar, like a flyout.
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
@@ -367,6 +372,7 @@ mod panel {
 
         fn poll_tray_events(&mut self, ctx: &egui::Context) {
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                debug_log(&format!("menu event: {ev:?}"));
                 if ev.id == self.quit_id {
                     std::process::exit(0);
                 } else if ev.id == self.open_id {
@@ -377,6 +383,7 @@ mod panel {
                 }
             }
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                debug_log(&format!("tray event: {ev:?} visible={}", self.visible));
                 if let TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Left,
                     button_state: tray_icon::MouseButtonState::Up,
@@ -386,6 +393,20 @@ mod panel {
                     let next = !self.visible;
                     self.set_visible(ctx, next);
                 }
+            }
+        }
+    }
+
+    /// Append a line to $RECONBRIDGE_DEBUG_LOG when set (tray-event diagnosis).
+    fn debug_log(msg: &str) {
+        if let Some(path) = std::env::var_os("RECONBRIDGE_DEBUG_LOG") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = writeln!(f, "[{}] {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
             }
         }
     }
