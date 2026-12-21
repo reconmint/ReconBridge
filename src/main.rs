@@ -352,13 +352,8 @@ fn print_push_summary(result: &PushResult) {
     );
 }
 
-fn send_heartbeat(
-    api: &BridgeApi,
-    tally: &TallyClient,
-    cfg: &Config,
-    last_reachable: &mut Option<bool>,
-) {
-    let status: TallyStatus = tally.ping();
+/// Log reachability transitions and publish the status to the tray panel.
+fn note_tally_status(status: &TallyStatus, last_reachable: &mut Option<bool>) {
     match (status.reachable, *last_reachable) {
         (false, previous) if previous != Some(false) => {
             eprintln!("[{}] TallyPrime unreachable: {}", now_hms(), status.error);
@@ -378,10 +373,12 @@ fn send_heartbeat(
         status.companies.clone(),
         status.active_company.clone(),
     );
+}
 
+fn send_heartbeat(api: &BridgeApi, tally_url: &str, cfg: &Config, status: &TallyStatus) {
     let payload = HeartbeatPayload {
         app_version: APP_VERSION.to_string(),
-        tally_url: tally.url().to_string(),
+        tally_url: tally_url.to_string(),
         tally_reachable: status.reachable,
         // Privacy (DPDP): company names never leave this PC. The backend
         // ignores this field; counts shown in the panel stay local.
@@ -420,14 +417,26 @@ fn submit_with_retry(
 
 fn run_loop(api: &BridgeApi, tally: &TallyClient, cfg: &Config) -> Result<()> {
     let mut last_heartbeat: Option<Instant> = None;
+    let mut last_ping: Option<Instant> = None;
+    let mut last_status: Option<TallyStatus> = None;
     let mut last_tally_reachable: Option<bool> = None;
     let mut network_backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
     let mut rate_backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(120));
     let mut auth_backoff = Backoff::new(Duration::from_secs(30), Duration::from_secs(300));
 
     loop {
+        // Local Tally ping every 3s keeps the panel/dot/tooltip fresh;
+        // the server heartbeat stays at 60s (no extra API traffic).
+        if last_ping.is_none_or(|at| at.elapsed() >= Duration::from_secs(3)) {
+            let status = tally.ping();
+            note_tally_status(&status, &mut last_tally_reachable);
+            last_status = Some(status);
+            last_ping = Some(Instant::now());
+        }
         if last_heartbeat.is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL) {
-            send_heartbeat(api, tally, cfg, &mut last_tally_reachable);
+            if let Some(status) = &last_status {
+                send_heartbeat(api, tally.url(), cfg, status);
+            }
             last_heartbeat = Some(Instant::now());
         }
 
