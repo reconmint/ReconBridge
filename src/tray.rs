@@ -1507,9 +1507,12 @@ mod panel {
                 .with_transparent(true)
                 .with_window_level(egui::WindowLevel::AlwaysOnTop)
                 .with_position(egui::Pos2::new(init_x, init_y))
-                // Always egui-visible; the tray thread owns real visibility
-                // via Win32 (hidden windows stop egui frame pumping).
-                .with_visible(true),
+                // Created hidden (egui may stop pumping frames for hidden
+                // windows, but the tray thread owns real visibility via
+                // Win32 and egui resumes when shown). The window therefore
+                // never flashes at a default position: its first appearance
+                // is the anchored click-show position.
+                .with_visible(show_on_start),
             ..Default::default()
         };
         // Tray is up: detach from any console so no command prompt is shown.
