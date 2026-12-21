@@ -121,14 +121,19 @@ fn cmd_run(cli: Cli, path: PathBuf, mut cfg: Config) -> Result<()> {
     println!("  Device    : {}", cfg.device_name);
     let install = detect_tally_install();
     println!("  TallyPrime: {}", describe_install(install.as_ref()));
-    let initial = tally.ping();
-    reconmint_bridge::tray::set_status(
-        initial.reachable,
-        initial.companies.clone(),
-        initial.active_company.clone(),
-    );
-    if !initial.reachable {
-        print_enable_port_steps(install.as_ref());
+    // In tray mode the panel starts in the Connecting (Unknown) state and
+    // the first heartbeat ping resolves it — don't block the UI on a ping.
+    // Console mode keeps the up-front ping + printed guidance.
+    if cli.show_console {
+        let initial = tally.ping();
+        reconmint_bridge::tray::set_status(
+            initial.reachable,
+            initial.companies.clone(),
+            initial.active_company.clone(),
+        );
+        if !initial.reachable {
+            print_enable_port_steps(install.as_ref());
+        }
     }
     println!("Waiting for Tally pushes from ReconMint...");
     if cli.show_console {

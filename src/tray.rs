@@ -328,7 +328,7 @@ mod panel {
 
     /// Logical window size of the flyout (must match NativeOptions below).
     const PANEL_W: f32 = 380.0;
-    const PANEL_H: f32 = 660.0;
+    const PANEL_H: f32 = 710.0;
 
     // --- Win32 window control (visibility owned by the tray thread) ---
     #[allow(non_snake_case)]
@@ -610,22 +610,27 @@ mod panel {
         );
         let fg = if phase.is_some() { BRAND } else { MUTED };
         let c = rect.center();
-        let start = phase.unwrap_or(-0.6);
-        let pts: Vec<egui::Pos2> = (0..=16)
+        // Arc ends at the top-right (-1.2 rad); arrowhead points along the
+        // clockwise tangent there (classic refresh glyph).
+        let end_a = phase.unwrap_or(0.0) - 1.2;
+        let start = end_a - 4.4;
+        let pts: Vec<egui::Pos2> = (0..=24)
             .map(|i| {
-                let a = start + (i as f32 / 16.0) * 4.4;
-                c + Vec2::new(a.cos() as f32 * 9.0, a.sin() as f32 * 9.0)
+                let a = start + (i as f32 / 24.0) * 4.4;
+                c + Vec2::new(a.cos() * 9.0, a.sin() * 9.0)
             })
             .collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.2, fg)));
-        // Arrowhead at arc end: two wings swept back from the tangent.
-        let end_a = start + 4.4;
+        painter.add(egui::Shape::line(pts, Stroke::new(2.4, fg)));
         let end = c + Vec2::new(end_a.cos() * 9.0, end_a.sin() * 9.0);
-        for da in [std::f32::consts::PI - 0.65, std::f32::consts::PI + 0.65] {
-            let aa = end_a + da;
-            let p2 = end + Vec2::new(aa.cos() * 6.5, aa.sin() * 6.5);
-            painter.line_segment([end, p2], Stroke::new(2.2, fg));
-        }
+        let tangent = Vec2::new(-end_a.sin(), end_a.cos());
+        let radial = Vec2::new(end_a.cos(), end_a.sin());
+        let tip = end + tangent * 5.0;
+        let base = end - tangent * 1.5;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base + radial * 4.4, base - radial * 4.4],
+            fg,
+            Stroke::NONE,
+        ));
         resp
     }
 
@@ -972,9 +977,9 @@ mod panel {
             self.apply_status_to_tray(&status);
             // Dynamic height per state: no wasted space, no scrolling.
             let desired_h = match &status {
-                TrayStatus::Connected { .. } => 660.0,
-                TrayStatus::Unknown => 690.0,
-                TrayStatus::Disconnected => 840.0,
+                TrayStatus::Connected { .. } => 710.0,
+                TrayStatus::Unknown => 760.0,
+                TrayStatus::Disconnected => 890.0,
             };
             if (desired_h - self.last_h).abs() > 1.0 {
                 self.last_h = desired_h;
@@ -1104,7 +1109,7 @@ mod panel {
                                 match &status {
                                     TrayStatus::Connected { .. } => {
                                         pill(ui, Some(true), "Found");
-                                        pill(ui, Some(self.info.running), if self.info.running { "Running" } else { "Not running" });
+                                        pill(ui, Some(true), "Running");
                                         pill(ui, Some(true), "Port 9000 open");
                                     }
                                     TrayStatus::Disconnected => {
@@ -1148,7 +1153,10 @@ mod panel {
                             ui.add_space(6.0);
                             check_row(
                                 ui,
-                                if self.info.running {
+                                // A reachable port means Tally is running
+                                // somewhere answering — don't contradict the
+                                // Connected hero with the local process check.
+                                if connected || self.info.running {
                                     Mark::Ok
                                 } else if self.info.installed {
                                     Mark::Bad
@@ -1156,14 +1164,14 @@ mod panel {
                                     Mark::Idle
                                 },
                                 "2 · TallyPrime running",
-                                if self.info.running {
+                                if connected || self.info.running {
                                     "TallyPrime is open"
                                 } else if self.info.installed {
                                     "TallyPrime is not open or running"
                                 } else {
                                     "Open TallyPrime when you want to push"
                                 },
-                                if self.info.running {
+                                if connected || self.info.running {
                                     "Running"
                                 } else if self.info.installed {
                                     "Stopped"
