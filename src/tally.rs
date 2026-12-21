@@ -122,7 +122,8 @@ pub fn build_company_list_xml() -> String {
         <TDLMESSAGE>
           <COLLECTION NAME="List of Companies">
             <TYPE>Company</TYPE>
-            <FETCH>NAME, GSTINNUMBER, TAXREGISTRATIONNUMBER, GSTIN</FETCH>
+            <NATIVEMETHOD>Name</NATIVEMETHOD>
+            <NATIVEMETHOD>GSTRegistrationNumber</NATIVEMETHOD>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -170,7 +171,7 @@ pub fn parse_company_list_xml(xml: &str) -> Result<Vec<String>> {
             Ok(Event::Start(event)) => {
                 saw_element = true;
                 let name = name_upper(&event);
-                if name == "COMPANY" {
+                if name == "COMPANY" || name == "COMPANYONDISK" {
                     for attr in event.attributes().flatten() {
                         if attr.key.as_ref().eq_ignore_ascii_case(b"NAME") {
                             push_unique(&mut companies, &attr_value(&attr));
@@ -182,7 +183,7 @@ pub fn parse_company_list_xml(xml: &str) -> Result<Vec<String>> {
             Ok(Event::Empty(event)) => {
                 saw_element = true;
                 let name = name_upper(&event);
-                if name == "COMPANY" {
+                if name == "COMPANY" || name == "COMPANYONDISK" {
                     for attr in event.attributes().flatten() {
                         if attr.key.as_ref().eq_ignore_ascii_case(b"NAME") {
                             push_unique(&mut companies, &attr_value(&attr));
@@ -219,7 +220,63 @@ pub fn parse_company_list_xml(xml: &str) -> Result<Vec<String>> {
     Ok(companies)
 }
 
-const GSTIN_TAGS: [&str; 3] = ["GSTINNUMBER", "TAXREGISTRATIONNUMBER", "GSTIN"];
+const GSTIN_TAGS: [&str; 4] = [
+    "GSTREGISTRATIONNUMBER",
+    "GSTINNUMBER",
+    "TAXREGISTRATIONNUMBER",
+    "GSTIN",
+];
+
+/// TallyPrime Export XML request listing every company on disk (loaded or
+/// shut) with basic metadata. Shut companies expose no GSTIN.
+pub fn build_companies_on_disk_xml() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>CompaniesOnDisk</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="CompaniesOnDisk" ISMODIFY="No">
+            <TYPE>Company on Disk</TYPE>
+            <NATIVEMETHOD>Name</NATIVEMETHOD>
+            <NATIVEMETHOD>CompanyNumber</NATIVEMETHOD>
+            <NATIVEMETHOD>StartingFrom</NATIVEMETHOD>
+            <NATIVEMETHOD>EndingAt</NATIVEMETHOD>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>"#
+        .to_string()
+}
+
+/// Merge on-disk company names with GSTINs from loaded companies.
+pub fn merge_company_infos(
+    on_disk: Vec<CompanyInfo>,
+    loaded: &[CompanyInfo],
+) -> Vec<CompanyInfo> {
+    let mut merged = on_disk;
+    for info in loaded {
+        if let Some(existing) = merged.iter_mut().find(|c| c.name == info.name) {
+            if existing.gstin.is_empty() && !info.gstin.is_empty() {
+                existing.gstin = info.gstin.clone();
+            }
+        } else {
+            merged.push(info.clone());
+        }
+    }
+    merged
+}
 
 /// Extract loaded companies with GSTINs from a TallyPrime Export response.
 /// GSTIN element names vary across TallyPrime versions (and are empty when
@@ -253,28 +310,42 @@ pub fn parse_company_infos_xml(xml: &str) -> Result<Vec<CompanyInfo>> {
             Ok(Event::Start(event)) => {
                 saw_element = true;
                 let name = name_upper(&event);
-                if name == "COMPANY" {
+                if name == "COMPANY" || name == "COMPANYONDISK" {
                     let mut info = CompanyInfo::default();
                     for attr in event.attributes().flatten() {
                         if attr.key.as_ref().eq_ignore_ascii_case(b"NAME") {
                             info.name = attr_value(&attr).trim().to_string();
                         }
                     }
-                    upsert(&mut infos, info);
+                    if info.name.is_empty() {
+                        // COMPANYONDISK rows carry the name in a child
+                        // element instead of an attribute; keep a placeholder
+                        // for the NAME text that follows.
+                        infos.push(info);
+                    } else {
+                        upsert(&mut infos, info);
+                    }
                 }
                 stack.push(name);
             }
             Ok(Event::Empty(event)) => {
                 saw_element = true;
                 let name = name_upper(&event);
-                if name == "COMPANY" {
+                if name == "COMPANY" || name == "COMPANYONDISK" {
                     let mut info = CompanyInfo::default();
                     for attr in event.attributes().flatten() {
                         if attr.key.as_ref().eq_ignore_ascii_case(b"NAME") {
                             info.name = attr_value(&attr).trim().to_string();
                         }
                     }
-                    upsert(&mut infos, info);
+                    if info.name.is_empty() {
+                        // COMPANYONDISK rows carry the name in a child
+                        // element instead of an attribute; keep a placeholder
+                        // for the NAME text that follows.
+                        infos.push(info);
+                    } else {
+                        upsert(&mut infos, info);
+                    }
                 }
             }
             Ok(Event::End(_)) => {
@@ -291,13 +362,15 @@ pub fn parse_company_infos_xml(xml: &str) -> Result<Vec<CompanyInfo>> {
                 } else {
                     ""
                 };
-                if parent == "COMPANY" && top == "NAME" {
+                if (parent == "COMPANY" || parent == "COMPANYONDISK") && top == "NAME" {
                     if let Some(last) = infos.last_mut() {
                         if last.name.is_empty() {
                             last.name = text;
                         }
                     }
-                } else if parent == "COMPANY" && GSTIN_TAGS.contains(&top) {
+                } else if (parent == "COMPANY" || parent == "COMPANYONDISK")
+                    && GSTIN_TAGS.contains(&top)
+                {
                     if let Some(last) = infos.last_mut() {
                         if last.gstin.is_empty() {
                             last.gstin = text.to_uppercase();
@@ -519,6 +592,10 @@ impl TallyClient {
             .http
             .post(&self.url)
             .header("Content-Type", "text/xml; charset=utf-8")
+            // TallyPrime's gateway truncates responses on reused keep-alive
+            // connections (observed: 50 of 62 companies); fresh connections
+            // per request return complete bodies.
+            .header("Connection", "close")
             .body(xml.to_owned());
         if let Some(limit) = timeout {
             request = request.timeout(limit);
@@ -549,18 +626,32 @@ impl TallyClient {
     }
 
     /// Ping TallyPrime and list loaded companies. Never returns an error; check `reachable`.
+    ///
+    /// `company_details` merges every company on disk (names) with GSTINs
+    /// from loaded companies; `companies` keeps the loaded-only names for
+    /// reachability/active-company logic.
     pub fn ping(&self) -> TallyStatus {
         match self.post_xml(&build_company_list_xml(), Some(PING_TIMEOUT)) {
             Ok(body) => match parse_company_infos_xml(&body) {
                 Ok(infos) => {
                     let companies: Vec<String> =
                         infos.iter().map(|c| c.name.clone()).collect();
+                    let on_disk: Vec<CompanyInfo> = self
+                        .post_xml(&build_companies_on_disk_xml(), Some(PING_TIMEOUT))
+                        .ok()
+                        .and_then(|b| parse_company_infos_xml(&b).ok())
+                        .unwrap_or_default();
+                    let company_details = if on_disk.is_empty() {
+                        infos.clone()
+                    } else {
+                        merge_company_infos(on_disk, &infos)
+                    };
                     TallyStatus {
                         reachable: true,
                         url: self.url.clone(),
                         active_company: companies.first().cloned().unwrap_or_default(),
                         companies,
-                        company_details: infos,
+                        company_details,
                         error: String::new(),
                     }
                 }
@@ -837,6 +928,47 @@ mod tests {
         assert_eq!(
             parse_company_list_xml(xml).unwrap(),
             vec!["Beta Traders", "Alpha & Co", "No GST Co"]
+        );
+    }
+
+    #[test]
+    fn merge_company_infos_overlays_gstin_on_disk_names() {
+        let on_disk = vec![
+            CompanyInfo { name: "Shut Co".into(), gstin: String::new() },
+            CompanyInfo { name: "Open Co".into(), gstin: String::new() },
+        ];
+        let loaded = vec![
+            CompanyInfo { name: "Open Co".into(), gstin: "27AABCU9603R1ZM".into() },
+            CompanyInfo { name: "Loaded Only".into(), gstin: "29ABCDE1234F1Z5".into() },
+        ];
+        let merged = merge_company_infos(on_disk, &loaded);
+        assert_eq!(
+            merged,
+            vec![
+                CompanyInfo { name: "Shut Co".into(), gstin: String::new() },
+                CompanyInfo { name: "Open Co".into(), gstin: "27AABCU9603R1ZM".into() },
+                CompanyInfo { name: "Loaded Only".into(), gstin: "29ABCDE1234F1Z5".into() },
+            ]
+        );
+        let disk_xml = build_companies_on_disk_xml();
+        assert!(disk_xml.contains("Company on Disk"), "{disk_xml}");
+        assert!(disk_xml.contains("NATIVEMETHOD"), "{disk_xml}");
+        let list_xml = build_company_list_xml();
+        assert!(list_xml.contains("GSTRegistrationNumber"), "{list_xml}");
+    }
+
+    #[test]
+    fn parses_companies_on_disk_elements() {
+        // Real CompaniesOnDisk response shape (TallyPrime 7.2): elements are
+        // COMPANYONDISK with a NAME child and no NAME attribute.
+        let xml = r#"<ENVELOPE><BODY><DATA><COLLECTION>
+            <COMPANYONDISK><ENDINGAT TYPE="Date">20270331</ENDINGAT><NAME TYPE="String">Disk Co One</NAME><CMPNUMSTR TYPE="String">100000</CMPNUMSTR></COMPANYONDISK>
+            <COMPANYONDISK><NAME TYPE="String">Disk Co Two</NAME><CMPNUMSTR TYPE="String">100001</CMPNUMSTR></COMPANYONDISK>
+        </COLLECTION></DATA></BODY></ENVELOPE>"#;
+        let infos = parse_company_infos_xml(xml).unwrap();
+        assert_eq!(
+            infos.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["Disk Co One", "Disk Co Two"]
         );
     }
 
