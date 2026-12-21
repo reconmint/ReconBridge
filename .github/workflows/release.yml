@@ -67,3 +67,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: signed/*
+          body: |
+            ReconBridge signed for free by SignPath.io using a certificate
+            issued by the SignPath Foundation (https://signpath.org).
+            Please verify the SHA-256 of your download before running it.

@@ -30,6 +30,13 @@ then run it. It is a self-contained executable (static MSVC CRT); no installer
 or admin rights are required. Keep the console window open while pushing, or
 add it to your Windows startup folder / Task Scheduler.
 
+Code signing: releases are signed for free by [SignPath.io](https://about.signpath.io)
+with a certificate issued by [SignPath Foundation](https://signpath.org)
+(application submitted; signed releases will be published here once approved).
+Until signed builds are available, Windows SmartScreen may show a prompt on
+first run — click *More info* → *Run anyway*. Please verify the SHA-256 of
+your download against the release notes before running it.
+
 Uninstall: stop ReconBridge, delete the `.exe`, and (if you added autostart)
 remove its entry/shortcut. Optionally delete
 `%APPDATA%\ReconMint\Bridge\config.json` to remove the saved pairing.
